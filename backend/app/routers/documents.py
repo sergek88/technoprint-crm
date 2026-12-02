@@ -415,6 +415,12 @@ async def get_document(doc_id: int, db: AsyncSession = Depends(get_db), _user: U
     client = await db.get(Client, doc.client_id)
     items = (await db.execute(select(DocumentItem).where(DocumentItem.document_id == doc_id).order_by(DocumentItem.id))).scalars().all()
     out = _doc_dict(doc, client.name if client else "", items)
+    # оплату часто ставят в боте («о 68») — она пишется только в заказ-долг, не в документ;
+    # статус счёта берём и из заказа, иначе оплаченный счёт показывался бы «долгом»
+    if doc.order_id and not out.get("is_paid"):
+        order = await db.get(Order, doc.order_id)
+        if order and order.is_paid:
+            out["is_paid"] = True
     if client:
         out["client_req"] = {k: getattr(client, k) for k in
                              ("full_name", "inn", "kpp", "address", "account", "corr_account", "bank", "bik", "director")}
@@ -689,6 +695,35 @@ async def finalize_document(doc_id: int, db: AsyncSession = Depends(get_db),
     await db.commit()
     await _broadcast_order(db, order)
     return {"ok": True, "order_id": order.id, "cash": is_receipt}
+
+
+# ───────────── снять отметку «оплачено» (ошибочно отметили) ─────────────
+@router.put("/{doc_id:int}/mark-unpaid")
+async def mark_document_unpaid(doc_id: int, db: AsyncSession = Depends(get_db),
+                               user: User = Depends(get_current_user)):
+    """Счёт снова становится долгом: снимается оплата и у документа, и у заказа-долга."""
+    doc = await db.get(Document, doc_id)
+    if not doc:
+        raise HTTPException(404, "Документ не найден")
+    root = await _root_doc(db, doc)
+    order = await db.get(Order, root.order_id) if root.order_id else None
+    if order and (order.amount_bank or 0) <= 0:
+        # товарный чек перевёл счёт в наличные — это не безналичный долг
+        raise HTTPException(400, "Счёт проведён наличными — снимать оплату нечего")
+    root.is_paid = False
+    if order:
+        order.is_paid = False
+        order.paid_at = None
+    audit(db, user, "mark_unpaid", f"Счёт №{root.number}", amount=(order.amount_bank if order else root.total))
+    await db.commit()
+    if order:
+        try:
+            from app.routers.orders import _enrich
+            await db.refresh(order, ["service", "client"])
+            await manager.broadcast("order_updated", _enrich(order).model_dump(mode="json"))
+        except Exception:
+            pass
+    return {"ok": True}
 
 
 # ───────────── счёт оплачен ─────────────

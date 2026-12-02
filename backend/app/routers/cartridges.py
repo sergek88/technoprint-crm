@@ -1,3 +1,4 @@
+import re
 from datetime import date as _date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -12,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.auth import get_current_user, require_admin, User
 from app.models import (Cartridge, CartridgeRefill, CartridgeModel, CartridgeWorker,
-                        CartridgeDefect, CartridgeSpecType, CartridgePrice, AppSetting, Client)
+                        CartridgeDefect, CartridgeSpecType, CartridgePrice, AppSetting, Client,
+                        Manufacturer)
 
 router = APIRouter(prefix="/api/cartridges", tags=["cartridges"])
 
@@ -24,7 +26,12 @@ _eff_date = func.coalesce(CartridgeRefill.last_date, CartridgeRefill.work_date, 
 async def cartridge_refs(db: AsyncSession = Depends(get_db), _user: User = Depends(get_current_user)):
     workers = (await db.execute(select(CartridgeWorker).order_by(CartridgeWorker.name))).scalars().all()
     defects = (await db.execute(select(CartridgeDefect).order_by(CartridgeDefect.name))).scalars().all()
-    models = (await db.execute(select(CartridgeModel.id, CartridgeModel.name).order_by(CartridgeModel.name))).all()
+    # модели со счётчиком картриджей — фронт сортирует подсказки по популярности
+    models = (await db.execute(
+        select(CartridgeModel.id, CartridgeModel.name, func.count(Cartridge.id).label("cnt"))
+        .select_from(CartridgeModel)
+        .join(Cartridge, Cartridge.model_id == CartridgeModel.id, isouter=True)
+        .group_by(CartridgeModel.id, CartridgeModel.name).order_by(CartridgeModel.name))).all()
     spec_types = (await db.execute(
         select(CartridgeSpecType).where(CartridgeSpecType.is_refill == True, CartridgeSpecType.is_active == True)
         .order_by(CartridgeSpecType.sort, CartridgeSpecType.name))).scalars().all()
@@ -40,10 +47,76 @@ async def cartridge_refs(db: AsyncSession = Depends(get_db), _user: User = Depen
     return {
         "workers": [{"id": w.id, "name": w.name} for w in workers],
         "defects": [{"id": d.id, "name": d.name} for d in defects],
-        "models": [{"id": m.id, "name": m.name} for m in models],
+        "models": [{"id": m.id, "name": m.name, "count": int(m.cnt or 0)} for m in models],
         "spec_types": [{"id": s.id, "name": s.name} for s in spec_types],
         "default_worker_id": default_worker_id,
     }
+
+
+# ───────────── справочник моделей картриджей (поиск / добавление по имени) ─────────────
+def _norm_model_name(name: str | None) -> str:
+    """Нормализация названия модели: обрезать края, схлопнуть внутренние пробелы в один."""
+    return re.sub(r"\s+", " ", (name or "").strip())
+
+
+async def _resolve_model(db: AsyncSession, name: str | None) -> tuple[CartridgeModel, bool]:
+    """Найти модель по имени (без учёта регистра и лишних пробелов, в т.ч. в БД) или создать новую.
+    Возвращает (модель, создана?). Строка не сохраняется до commit вызывающего."""
+    name = _norm_model_name(name)
+    if len(name) < 2:
+        raise HTTPException(400, "Укажите название модели картриджа")
+    if len(name) > 255:
+        raise HTTPException(400, "Слишком длинное название модели")
+    if re.fullmatch(r"(?i)(TPR)?\d{4,}", name):
+        raise HTTPException(400, "Похоже на штрих-код, а не на модель картриджа")
+    # справочник мигрирован из Access — в именах бывают хвостовые/двойные пробелы, нормализуем и сторону БД
+    db_norm = func.lower(func.regexp_replace(func.btrim(CartridgeModel.name), r"\s+", " ", "g"))
+    existing = (await db.execute(select(CartridgeModel).where(db_norm == name.lower())
+                                 .order_by(CartridgeModel.id).limit(1))).scalars().first()
+    if existing:
+        return existing, False
+    model = CartridgeModel(name=name)
+    db.add(model)
+    await db.flush()
+    return model, True
+
+
+@router.get("/models")
+async def cartridge_models(q: str = Query(default=""), db: AsyncSession = Depends(get_db),
+                           _user: User = Depends(get_current_user)):
+    """Модели картриджей с числом карточек (популярные сверху) — для автодополнения.
+    По цифрам ищем гибко: «211» найдёт «Pantum 211» и «TL-211»."""
+    q = (q or "").strip()
+    stmt = (select(CartridgeModel.id, CartridgeModel.name, func.count(Cartridge.id).label("cnt"))
+            .select_from(CartridgeModel)
+            .join(Cartridge, Cartridge.model_id == CartridgeModel.id, isouter=True)
+            .group_by(CartridgeModel.id, CartridgeModel.name))
+    if q:
+        conds = [CartridgeModel.name.ilike(f"%{q}%")]
+        digits = re.sub(r"\D", "", q)
+        if digits:
+            conds.append(func.regexp_replace(CartridgeModel.name, r"\D", "", "g").like(f"%{digits}%"))
+        stmt = stmt.where(or_(*conds))
+    rows = (await db.execute(stmt.order_by(desc("cnt"), CartridgeModel.name).limit(30))).all()
+    return [{"id": r.id, "name": r.name, "count": int(r.cnt or 0)} for r in rows]
+
+
+class ModelIn(BaseModel):
+    name: str
+    manufacturer_id: int | None = None
+
+
+@router.post("/models")
+async def create_model(body: ModelIn, db: AsyncSession = Depends(get_db),
+                       _user: User = Depends(get_current_user)):
+    """Добавить модель в справочник. Идемпотентно по имени: существующая → created=false."""
+    if body.manufacturer_id is not None and not await db.get(Manufacturer, body.manufacturer_id):
+        raise HTTPException(400, "Производитель не найден")
+    model, created = await _resolve_model(db, body.name)
+    if created and body.manufacturer_id is not None:
+        model.manufacturer_id = body.manufacturer_id
+    await db.commit()
+    return {"id": model.id, "name": model.name, "created": created}
 
 
 @router.get("/next-barcode")
@@ -89,6 +162,40 @@ def _fmt_barcode(n: int) -> str:
 
 async def _next_barcode(db: AsyncSession) -> str:
     return _fmt_barcode(await _next_num(db))
+
+
+def _barcode_key(code: str | None) -> tuple[str, str]:
+    """Ключ сравнения штрих-кодов, согласованный с /by-barcode:
+    ('digits', цифры без ведущих нулей) для кодов с цифрами, ('exact', lower) для чисто буквенных."""
+    s = (code or "").strip()
+    digits = re.sub(r"\D", "", s)
+    if digits:
+        return "digits", digits.lstrip("0") or "0"
+    return "exact", s.lower()
+
+
+async def _find_barcode_owner(db: AsyncSession, code: str, exclude_id: int | None = None):
+    """Картридж, уже занимающий этот штрих-код (по цифрам, как в /by-barcode), либо None."""
+    kind, key = _barcode_key(code)
+    if not key:
+        return None
+    stmt = (select(Cartridge.id, Cartridge.barcode, CartridgeModel.name.label("model"), Client.name.label("client"))
+            .select_from(Cartridge)
+            .join(CartridgeModel, CartridgeModel.id == Cartridge.model_id, isouter=True)
+            .join(Client, Client.id == Cartridge.client_id, isouter=True))
+    if kind == "digits":
+        norm = func.regexp_replace(Cartridge.barcode, r"\D", "", "g")
+        stmt = stmt.where(func.ltrim(norm, "0") == key)
+    else:
+        stmt = stmt.where(func.lower(Cartridge.barcode) == key)
+    if exclude_id is not None:
+        stmt = stmt.where(Cartridge.id != exclude_id)
+    return (await db.execute(stmt.order_by(Cartridge.id).limit(1))).first()
+
+
+def _barcode_taken(owner, code: str) -> HTTPException:
+    return HTTPException(409, f"Штрих-код {code} уже занят: {owner.model or 'картридж'} — "
+                              f"{owner.client or 'без клиента'} (№{owner.id})")
 
 
 # ───────────── печать листа штрих-кодов (наклейки на картриджи) ─────────────
@@ -679,7 +786,9 @@ async def delete_refill(rid: int, db: AsyncSession = Depends(get_db),
 class CartridgeIn(BaseModel):
     client_id: int
     model_id: int | None = None
+    model_name: str | None = None   # модель по имени (если model_id пуст): найти в справочнике или создать
     is_eternal: bool = True
+    is_china: bool = False
     remark: str | None = None
     barcode: str | None = None   # можно вписать/отсканировать код уже наклеенной этикетки
 
@@ -687,17 +796,43 @@ class CartridgeIn(BaseModel):
 @router.post("")
 async def create_cartridge(body: CartridgeIn, db: AsyncSession = Depends(get_db),
                            _user: User = Depends(get_current_user)):
-    barcode = (body.barcode or "").strip() or await _next_barcode(db)
-    c = Cartridge(barcode=barcode, client_id=body.client_id, model_id=body.model_id,
-                  is_eternal=body.is_eternal, remark=body.remark, created_at=datetime.now())
+    """Новый картридж клиенту. Порядок: штрих-код → проверка занятости → модель → запись,
+    чтобы 409 по коду никогда не шёл после уже сброшенной (flush) новой модели.
+    Код хранится как введён (strip): чужие/ручные номера в серию TPR не переписываем —
+    иначе _max_tpr() прыгнет и счётчик наклеек уедет навсегда."""
+    barcode = (body.barcode or "").strip()
+    if barcode:
+        # введённый/отсканированный код не должен совпадать по цифрам с существующим картриджем
+        owner = await _find_barcode_owner(db, barcode)
+        if owner:
+            raise _barcode_taken(owner, barcode)
+    else:
+        barcode = await _next_barcode(db)   # автокоды не проверяем — они всегда следующие свободные
+
+    model_id, model_name, created = body.model_id, None, False
+    mname = _norm_model_name(body.model_name)
+    if model_id is not None:
+        model = await db.get(CartridgeModel, model_id)
+        if not model:
+            raise HTTPException(400, "Модель не найдена")
+        model_name = model.name
+    elif mname:
+        model, created = await _resolve_model(db, mname)
+        model_id, model_name = model.id, model.name
+
+    c = Cartridge(barcode=barcode, client_id=body.client_id, model_id=model_id,
+                  is_eternal=body.is_eternal, is_china=body.is_china, remark=body.remark,
+                  created_at=datetime.now())
     db.add(c)
     await db.commit()
-    return {"ok": True, "id": c.id, "barcode": barcode}
+    return {"ok": True, "id": c.id, "barcode": barcode, "model_id": model_id, "model": model_name,
+            "created_model": created}
 
 
 class CartridgeEditIn(BaseModel):
     barcode: str | None = None
     model_id: int | None = None
+    model_name: str | None = None   # модель по имени (если model_id пуст): найти в справочнике или создать
     client_id: int | None = None
     is_eternal: bool | None = None
     is_china: bool | None = None
@@ -713,10 +848,24 @@ async def update_cartridge(cid: int, body: CartridgeEditIn, db: AsyncSession = D
         raise HTTPException(404, "Картридж не найден")
     if body.barcode is not None:
         bc = body.barcode.strip()
-        if bc:
+        # форма всегда шлёт barcode: присваиваем только при РЕАЛЬНОЙ смене строки (правка примечания/клиента
+        # не должна тихо переписать код), а занятость проверяем только при смене по цифрам —
+        # в базе есть исторические дубли, у них правка не должна падать с 409
+        if bc and bc != (c.barcode or ""):
+            if _barcode_key(bc) != _barcode_key(c.barcode):
+                owner = await _find_barcode_owner(db, bc, exclude_id=cid)
+                if owner:
+                    raise _barcode_taken(owner, bc)
             c.barcode = bc
+    created = False
+    mname = _norm_model_name(body.model_name)
     if body.model_id is not None:
+        if not await db.get(CartridgeModel, body.model_id):
+            raise HTTPException(400, "Модель не найдена")
         c.model_id = body.model_id
+    elif mname:
+        model, created = await _resolve_model(db, mname)
+        c.model_id = model.id
     if body.client_id is not None:
         c.client_id = body.client_id
     if body.is_eternal is not None:
@@ -725,5 +874,7 @@ async def update_cartridge(cid: int, body: CartridgeEditIn, db: AsyncSession = D
         c.is_china = body.is_china
     if body.remark is not None:
         c.remark = body.remark
+    model = await db.get(CartridgeModel, c.model_id) if c.model_id else None
     await db.commit()
-    return {"ok": True, "id": c.id, "barcode": c.barcode}
+    return {"ok": True, "id": c.id, "barcode": c.barcode, "model_id": c.model_id,
+            "model": model.name if model else None, "created_model": created}

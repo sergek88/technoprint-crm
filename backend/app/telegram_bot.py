@@ -15,6 +15,7 @@ TechnoPrint Telegram Bot — уведомления и команды.
 Текстовые сообщения:
   "оплатили счет 485"     → пометить счёт оплаченным
   "о 485 486 487"         → массовая оплата счетов
+  "отмена 485"            → снять ошибочную оплату (счёт снова долг)
   "товар 5000"            → добавить расход (запчасти/ОЗОН)
   "т 5000 3200"           → несколько расходов сразу
 """
@@ -30,7 +31,7 @@ TZ_YEKATERINBURG = timezone(timedelta(hours=5))
 from telegram import Bot, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from app.config import TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, BANK_COMMISSION, CARD_COMMISSION
+from app.config import TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, TG_PROXY, BANK_COMMISSION, CARD_COMMISSION
 
 logger = logging.getLogger(__name__)
 
@@ -307,6 +308,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text = update.message.text.strip().lower()
 
+    # --- Отмена оплаты: «отмена 68», «отмена 68 79», «отменить оплату 68» ---
+    # ВАЖНО: раньше разбора «оплат…» — иначе «отменить оплату 68» ПОСТАВИТ оплату
+    m = re.match(r'^отмен\w*\s+(?:оплат\w*\s+)?(?:сч[её]т\w*\s+)?№?\s*(\d[\d\s,]*)$', text)
+    if m:
+        numbers = [n for n in re.split(r'[\s,]+', m.group(1).strip()) if n]
+        if numbers:
+            await _handle_invoice_unpaid(update, numbers)
+            return
+
     # --- Bulk payment: "о 485 486 487" or "о 485,486,487" ---
     m = re.match(r'^о\s+([\d\s,]+)$', text)
     if m:
@@ -362,10 +372,12 @@ async def _handle_bulk_invoice_paid(update: Update, invoice_numbers: list[str]):
     results = []
     async with async_session() as db:
         for inv in invoice_numbers:
+            # номер счёта может повторяться (нумерация 2025 и 2026) — берём самый свежий
             result = await db.execute(
                 select(Order).where(Order.invoice_number == inv, Order.is_paid == False)
+                .order_by(Order.date.desc(), Order.id.desc())
             )
-            order = result.scalar_one_or_none()
+            order = result.scalars().first()
             if order:
                 order.is_paid = True
                 order.paid_at = datetime.now()
@@ -376,7 +388,7 @@ async def _handle_bulk_invoice_paid(update: Update, invoice_numbers: list[str]):
                 result2 = await db.execute(
                     select(Order).where(Order.invoice_number == inv)
                 )
-                existing = result2.scalar_one_or_none()
+                existing = result2.scalars().first()
                 if existing:
                     results.append(f"⏭ {inv} — уже оплачен")
                 else:
@@ -386,6 +398,58 @@ async def _handle_bulk_invoice_paid(update: Update, invoice_numbers: list[str]):
     paid_count = sum(1 for r in results if r.startswith("✅"))
     header = f"Оплата счетов ({paid_count}/{len(invoice_numbers)}):\n\n"
     await update.message.reply_text(header + "\n".join(results))
+
+
+async def _handle_invoice_unpaid(update: Update, invoice_numbers: list[str]):
+    """«отмена 68» — снять ошибочную отметку «оплачено»: счёт снова становится долгом."""
+    from types import SimpleNamespace
+    from app.database import async_session
+    from app.models import Order, Document, Client
+    from app.audit_log import log as audit
+    from app.ws import manager
+    from sqlalchemy import select
+
+    tg_user = SimpleNamespace(id=None, username="telegram")
+    results, undone = [], []
+    async with async_session() as db:
+        for inv in invoice_numbers:
+            # номер может повторяться (2025/2026) — снимаем с последнего отмеченного оплаченным;
+            # старые записи без paid_at (импорт истории) и наличные чеки не трогаем
+            order = (await db.execute(
+                select(Order).where(Order.invoice_number == inv, Order.is_paid == True,
+                                    Order.amount_bank > 0, Order.paid_at.is_not(None))
+                .order_by(Order.paid_at.desc(), Order.id.desc())
+            )).scalars().first()
+            if not order:
+                unpaid = (await db.execute(select(Order.id).where(
+                    Order.invoice_number == inv, Order.is_paid == False))).first()
+                if unpaid:
+                    results.append(f"⏭ {inv} — и так не оплачен")
+                else:
+                    results.append(f"❌ {inv} — не найден")
+                continue
+            client = await db.get(Client, order.client_id)
+            order.is_paid = False
+            order.paid_at = None
+            for d in (await db.execute(select(Document).where(Document.order_id == order.id))).scalars().all():
+                d.is_paid = False
+            audit(db, tg_user, "mark_unpaid", f"Счёт №{inv} (бот)", amount=order.amount_bank)
+            undone.append(order.id)
+            results.append(f"↩️ {inv} — снова не оплачен: {client.name if client else '?'} — "
+                           f"{_fmt(order.amount_bank + order.amount_card)}")
+        await db.commit()
+
+    for oid in undone:   # открытые страницы ЦРМ (долги, журнал) обновятся сами
+        try:
+            await manager.broadcast("order_updated", {"id": oid})
+        except Exception:
+            pass
+
+    if len(invoice_numbers) == 1:
+        text = results[0] + ("\nДолг вернулся в список." if undone else "")
+    else:
+        text = f"Отмена оплаты ({len(undone)}/{len(invoice_numbers)}):\n\n" + "\n".join(results)
+    await update.message.reply_text(text)
 
 
 async def _handle_invoice_paid(update: Update, invoice_number: str):
@@ -399,15 +463,15 @@ async def _handle_invoice_paid(update: Update, invoice_number: str):
             select(Order).where(
                 Order.invoice_number == invoice_number,
                 Order.is_paid == False,
-            )
+            ).order_by(Order.date.desc(), Order.id.desc())
         )
-        order = result.scalar_one_or_none()
+        order = result.scalars().first()
         if not order:
             # Maybe already paid or doesn't exist
             result2 = await db.execute(
                 select(Order).where(Order.invoice_number == invoice_number)
             )
-            existing = result2.scalar_one_or_none()
+            existing = result2.scalars().first()
             if existing:
                 await update.message.reply_text(f"Счёт {invoice_number} уже оплачен ✅")
             else:
@@ -750,7 +814,12 @@ async def start_bot():
         return
 
     try:
-        tg_app = Application.builder().token(TG_BOT_TOKEN).build()
+        builder = Application.builder().token(TG_BOT_TOKEN)
+        if TG_PROXY:
+            # и отправка, и getUpdates идут через туннель
+            builder = builder.proxy(TG_PROXY).get_updates_proxy(TG_PROXY)
+            logger.info("Telegram via proxy %s", TG_PROXY.split("@")[-1])
+        tg_app = builder.build()
 
         tg_app.add_handler(CommandHandler("today", cmd_today))
         tg_app.add_handler(CommandHandler("month", cmd_month))
@@ -770,6 +839,7 @@ async def start_bot():
                 f"Текстом (своими словами):\n"
                 f"«оплатили 485» — пометить счёт оплаченным\n"
                 f"«о 485 486 487» — массовая оплата\n"
+                f"«отмена 485» — снять ошибочную оплату\n"
                 f"«заказал 3500» — добавить расход ОЗОН\n"
                 f"«т 5000 3200» — несколько расходов\n"
                 f"«к 5000» — расход из кассы\n"

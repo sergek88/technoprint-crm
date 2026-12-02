@@ -6,6 +6,9 @@ services:
       - "127.0.0.1:8003:8000"
     env_file:
       - ./backend/.env
+    environment:
+      # socks5://tp-tg-tunnel:1080 на РФ-сервере; пусто — Telegram напрямую
+      TG_PROXY: ${TG_PROXY:-}
     depends_on:
       tp-db:
         condition: service_healthy
@@ -25,6 +28,21 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: always
+
+  # Нужен, только если сервер в РФ и api.telegram.org режется. Включается в .env:
+  #   COMPOSE_PROFILES=tg-tunnel
+  #   TG_TUNNEL_TARGET=user@зарубежный-сервер   (ключ — tg-tunnel/keys/id, known_hosts рядом)
+  #   TG_PROXY=socks5://tp-tg-tunnel:1080
+  tp-tg-tunnel:
+    build: ./tg-tunnel
+    container_name: tp-tg-tunnel
+    profiles: ["tg-tunnel"]
+    command: ["${TG_TUNNEL_TARGET:-}"]
+    volumes:
+      - ./tg-tunnel/keys:/keys:ro
+    ports:
+      - "127.0.0.1:18990:1080"
     restart: always
 
 volumes:

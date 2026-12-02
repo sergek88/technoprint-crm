@@ -6,4 +6,4 @@ python-dotenv==1.0.1
 bcrypt==4.2.1
 PyJWT==2.10.1
 openpyxl==3.1.5
-python-telegram-bot==21.9
+python-telegram-bot[socks]==21.9

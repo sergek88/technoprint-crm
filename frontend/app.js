@@ -8,11 +8,37 @@ async function api(path, opts = {}) {
     if (method !== 'GET' && opts.offline && window.TP) {
         return await TP.write(path, opts);
     }
+    // GET с временным (офлайн-созданным) id: подставить настоящий, если уже известен; иначе — с устройства
+    if (method === 'GET' && window.TP && TP.pathHasTemp(path)) {
+        path = TP.resolveGetPath(path);
+        if (TP.pathHasTemp(path)) {
+            const local = await TP.tempGet(path);
+            if (local != null) return local;
+            throw new Error('Ещё не отправлено на сервер — откроется, когда появится связь');
+        }
+    }
     const token = localStorage.getItem(TOKEN_KEY);
     const headers = { ...opts.headers };
     if (!(opts.body instanceof FormData)) headers['Content-Type'] = 'application/json';
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch(`${API}${path}`, { ...opts, headers });
+    let res;
+    try {
+        res = await fetch(`${API}${path}`, { ...opts, headers });
+    } catch (e) {
+        if (window.TP) TP.noteNet('error');
+        if (method === 'GET' && window.TP) { const local = await TP.offlineGet(path); if (local != null) return local; }
+        throw new Error(method === 'GET' ? 'Нет связи с сервером' : 'Нет связи с сервером — это действие доступно только онлайн');
+    }
+    // ответ из кэша Service Worker помечен X-TP-Offline: сервера сейчас нет.
+    // Поиск/подсказки тогда считаем на устройстве (по офлайн-справочнику), карточки — из кэша или заготовкой.
+    if (method === 'GET' && window.TP) {
+        const off = res.headers.get('X-TP-Offline');
+        TP.noteNet(off || 'ok');
+        if (off && (TP.isLocalFirst(path) || !res.ok)) {
+            const local = await TP.offlineGet(path, { persist: off !== 'timeout' });
+            if (local != null) return local;
+        }
+    }
     if (res.status === 401) {
         localStorage.removeItem(TOKEN_KEY);
         location.href = '/login.html';
@@ -20,6 +46,7 @@ async function api(path, opts = {}) {
     }
     if (!res.ok) {
         const data = await res.json().catch(() => ({}));
+        if (method !== 'GET' && res.status >= 502 && res.status <= 504) throw new Error('Сервер временно недоступен — повторите через минуту');
         throw new Error(data.detail || 'Ошибка сервера');
     }
     if (res.status === 204) return null;
@@ -184,11 +211,13 @@ function app() {
         cartRefs: { workers: [], defects: [], models: [], spec_types: [] },
         showRefill: false,
         refillForm: { id: null, cartridge_id: '', date: new Date().toISOString().split('T')[0], spec_type_id: 1, worker_id: '', defect_id: '', remark: '', price: '' },
-        showNewCart: false,
-        newCart: { model_id: '', barcode: '' },
+        // модалка «Новый картридж»: клиент и модель с автодополнением, штрих-код под сканер
+        showNewCartModal: false,
+        newCartForm: { client_id: null, client_name: '', model_id: null, model_name: '', barcode: '', is_china: false, remark: '' },
+        ncClients: [], ncModels: [], ncSaving: false,
         showEditCart: false,
-        editCartForm: { barcode: '', model_id: '', client_id: null, client_name: '', is_eternal: false, is_china: false, remark: '' },
-        editCartClients: [],
+        editCartForm: { barcode: '', model_id: '', model_name: '', client_id: null, client_name: '', is_eternal: false, is_china: false, remark: '' },
+        editCartClients: [], editCartModels: [],
         focusedCart: null,              // картридж, найденный по штрих-коду (баннер «Повторить»)
         showLabels: false,              // печать листа штрих-кодов
         labelForm: { count: 36, start: null, text: '', w: 52, h: 22 },  // w/h — размер наклейки, мм
@@ -219,7 +248,7 @@ function app() {
         // прайс-лист (цены заправок по моделям)
         priceList: [], priceQuery: '', priceModel: null, priceModelLoading: false,
         // оффлайн-режим
-        online: navigator.onLine, pending: 0, syncing: false, syncFailed: [],
+        online: navigator.onLine, pending: 0, syncing: false, syncFailed: [], showSyncFailed: false,
         // товар (продажа товара)
         goodsView: 'new', goodsJournal: [], goodsJrnQ: '', goodsJrnBilled: 'all', goodsJrnPeriod: 'all', goodsJrnSum: { count: 0, sum: 0 }, goodsJrnOff: 0, goodsJrnMore: false,
         goodsQuery: '',
@@ -291,6 +320,9 @@ function app() {
         },
 
         async init() {
+            // Alpine сам вызывает init(); второй вызов удваивал обработчики и отправку очереди
+            if (this._booted) return;
+            this._booted = true;
             // Check auth
             const token = localStorage.getItem(TOKEN_KEY);
             if (!token) { location.href = '/login.html'; return; }
@@ -305,9 +337,14 @@ function app() {
             if (window.TP) {
                 await TP.init();
                 const apply = (st) => { this.online = st.online; this.pending = st.pending; this.syncing = st.syncing; this.syncFailed = st.failed || []; };
-                TP.onChange(apply); apply(TP.state());
-                window.addEventListener('online', () => { this.online = true; this.connectWS(); this.syncLabelCounter(); });
-                window.addEventListener('offline', () => { this.online = false; });
+                // «онлайн» = сервер реально отвечает (а не просто подключён Wi-Fi) — решает движок
+                let wasOnline = TP.state().online;
+                TP.onChange((st) => {
+                    apply(st);
+                    if (st.online && !wasOnline) { this.connectWS(); this.syncLabelCounter(); }
+                    wasOnline = st.online;
+                });
+                apply(TP.state());
                 window.addEventListener('tp-synced', (ev) => this.afterSync(ev && ev.detail));
             }
 
@@ -317,7 +354,8 @@ function app() {
                 localStorage.setItem('tp_user', JSON.stringify(this.user));
             } catch {
                 const cached = localStorage.getItem('tp_user');
-                if (!navigator.onLine && cached) {
+                // нет связи с сервером (401 api() обработал бы сам) — работаем под последним вошедшим
+                if (cached && localStorage.getItem(TOKEN_KEY)) {
                     this.user = JSON.parse(cached);
                 } else {
                     localStorage.removeItem(TOKEN_KEY);
@@ -346,7 +384,7 @@ function app() {
         // чтобы авто-код новой карточки не совпал с уже напечатанной наклейкой
         async syncLabelCounter() {
             const last = Number(localStorage.getItem('tp_label_last') || '0');
-            if (last > 0 && navigator.onLine) {
+            if (last > 0 && this.online) {
                 try { await api('/api/cartridges/labels/commit?last=' + last, { method: 'POST' }); } catch (e) {}
             }
         },
@@ -355,7 +393,10 @@ function app() {
         async afterSync(detail) {
             try {
                 if (this.pending === 0 && (this.syncFailed || []).length) {
-                    this.toast('Часть изменений отклонена сервером (см. значок офлайна)', 'error');
+                    // показываем сами причины (например, 409 «штрих-код занят: чей»), не общий текст;
+                    // полный список — по клику на значок «Отклонено N» в шапке
+                    const det = this.syncFailed.slice(-3).map(f => f && f.detail).filter(Boolean).join(' · ');
+                    this.toast('Сервер отклонил: ' + (det || 'часть изменений'), 'error', 8000);
                 }
                 // открытый офлайн-документ (temp id<0) переоткрыть под реальным id, иначе закрыть
                 let handledDoc = false;
@@ -365,10 +406,16 @@ function app() {
                     else { this.closeDoc(); }
                     handledDoc = true;
                 }
+                // карточки с временными id откроются под настоящими (api() подставит id из очереди)
                 await this._reloadActiveCard();
                 if (!handledDoc && this.showDoc && this.doc && this.doc.id > 0) await this.openDoc(this.doc.id);
                 if (this.page === 'dashboard') this.loadDashboard();
+                if (this.page === 'cartridges') this.loadCartRefs();   // новые модели, заведённые без связи
+                this.loadRefData();                                     // новые клиенты — под настоящими id
                 this.loadDebtCount();
+                if (this.pending === 0 && !(this.syncFailed || []).length) {
+                    this.toast('Связь есть — всё, что сделано без интернета, отправлено на сервер', 'success', 5000);
+                }
             } catch (e) {}
         },
 
@@ -437,9 +484,11 @@ function app() {
             const input = prompt('Сумма (пусто = всё):');
             if (input === null) return;
             const amt = input.trim() ? parseFloat(input.trim()) : '';
-            const url = amt ? `/api/dashboard/cash-register/withdraw?amount=${amt}` : '/api/dashboard/cash-register/withdraw';
+            const base = '/api/dashboard/cash-register/withdraw?on_date=' + this.todayStr();
+            const url = amt ? base + '&amount=' + amt : base;
             try {
-                const res = await api(url, { method: 'POST' });
+                const res = await api(url, { method: 'POST', offline: { kind: 'generic' } });
+                if (res && res._offline) { this.toast('Снятие из кассы записано без связи — проведётся, когда появится интернет', 'info'); return; }
                 if (res.ok) {
                     let msg = `Забрано ${this.fmt(res.amount)} из кассы`;
                     if (res.added_to_salary) {
@@ -606,11 +655,11 @@ function app() {
                     notes: this.orderForm.notes || null,
                 };
                 if (this.editingOrder) {
-                    await api(`/api/orders/${this.editingOrder.id}`, { method: 'PUT', body: JSON.stringify(body) });
-                    this.toast('Заказ обновлён', 'success');
+                    const r = await api(`/api/orders/${this.editingOrder.id}`, { method: 'PUT', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                    this.offToast(r, 'Заказ обновлён');
                 } else {
-                    await api('/api/orders', { method: 'POST', body: JSON.stringify(body) });
-                    this.toast('Заказ добавлен', 'success');
+                    const r = await api('/api/orders', { method: 'POST', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                    this.offToast(r, 'Заказ добавлен');
                 }
                 this.resetOrderForm();
                 this.showOrderForm = false;
@@ -633,8 +682,8 @@ function app() {
         async deleteOrder(id) {
             if (!confirm('Удалить заказ?')) return;
             try {
-                await api(`/api/orders/${id}`, { method: 'DELETE' });
-                this.toast('Заказ удалён', 'success');
+                const r = await api(`/api/orders/${id}`, { method: 'DELETE', offline: { kind: 'generic' } });
+                this.offToast(r, 'Заказ удалён');
                 await this.loadOrders();
             } catch (e) {
                 this.toast(e.message, 'error');
@@ -643,8 +692,8 @@ function app() {
 
         async markPaid(orderId) {
             try {
-                await api(`/api/orders/${orderId}/mark-paid`, { method: 'PUT' });
-                this.toast('Оплата отмечена', 'success');
+                const r = await api(`/api/orders/${orderId}/mark-paid`, { method: 'PUT', offline: { kind: 'generic' } });
+                this.offToast(r, 'Оплата отмечена');
                 // Refresh relevant data
                 if (this.page === 'orders') await this.loadOrders();
                 if (this.page === 'debts') { await this.loadDebts(); await this.loadDebtsByClient(); }
@@ -702,8 +751,9 @@ function app() {
                 if (this.editingClient) {
                     const cid = this.editingClient.id || this.editingClient.client_id;
                     if (!cid) { this.toast('Не удалось определить клиента', 'error'); return; }
-                    const updated = await api(`/api/clients/${cid}`, { method: 'PUT', body: JSON.stringify(this.clientForm) });
-                    this.toast('Клиент обновлён', 'success');
+                    const r = await api(`/api/clients/${cid}`, { method: 'PUT', body: JSON.stringify(this.clientForm), offline: { kind: 'client_edit' } });
+                    this.offToast(r, 'Клиент обновлён');
+                    const updated = (r && !r._offline) ? r : (r ? { ...this.clientForm } : null);
                     // сразу отразить изменения в открытой карточке и списках (без «кажется не сохранилось»)
                     if (updated) {
                         if (this.selectedClient && (this.selectedClient.id === cid)) Object.assign(this.selectedClient, updated);
@@ -713,9 +763,9 @@ function app() {
                         }
                     }
                 } else {
-                    const newClient = await api('/api/clients', { method: 'POST', body: JSON.stringify(this.clientForm) });
-                    this.toast('Клиент создан', 'success');
-                    this.clients.push(newClient);
+                    const newClient = await api('/api/clients', { method: 'POST', body: JSON.stringify(this.clientForm), offline: { kind: 'client_add' } });
+                    this.offToast(newClient, 'Клиент создан');
+                    if (newClient && newClient.id != null) this.clients.push(newClient);
                 }
                 this.showClientModal = false;
                 if (this.page === 'clients') await this.loadClients();
@@ -748,11 +798,11 @@ function app() {
             try {
                 const body = { ...this.expForm };
                 if (this.editingExpense) {
-                    await api(`/api/expenses/${this.editingExpense.id}`, { method: 'PUT', body: JSON.stringify(body) });
-                    this.toast('Расход обновлён', 'success');
+                    const r = await api(`/api/expenses/${this.editingExpense.id}`, { method: 'PUT', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                    this.offToast(r, 'Расход обновлён');
                 } else {
-                    await api('/api/expenses', { method: 'POST', body: JSON.stringify(body) });
-                    this.toast('Расход добавлен', 'success');
+                    const r = await api('/api/expenses', { method: 'POST', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                    this.offToast(r, 'Расход добавлен');
                 }
                 this.showExpForm = false;
                 this.expForm = { date: new Date().toISOString().split('T')[0], category: 'parts', description: 'ОЗОН', amount: 0, from_cash_register: false, source: 'ozon' };
@@ -766,8 +816,8 @@ function app() {
         async deleteExpense(id) {
             if (!confirm('Удалить расход?')) return;
             try {
-                await api(`/api/expenses/${id}`, { method: 'DELETE' });
-                this.toast('Расход удалён', 'success');
+                const r = await api(`/api/expenses/${id}`, { method: 'DELETE', offline: { kind: 'generic' } });
+                this.offToast(r, 'Расход удалён');
                 await this.loadExpenses();
             } catch (e) {
                 this.toast(e.message, 'error');
@@ -810,11 +860,11 @@ function app() {
             try {
                 const body = {};
                 body[field] = parseFloat(value) || 0;
-                const result = await api(`/api/monthly-costs/${this.year}/${month}`, { method: 'PUT', body: JSON.stringify(body) });
+                const result = await api(`/api/monthly-costs/${this.year}/${month}`, { method: 'PUT', body: JSON.stringify(body), offline: { kind: 'generic' } });
                 // Update local
                 const idx = this.monthlyCosts.findIndex(c => c.month === month);
-                if (idx >= 0 && result) this.monthlyCosts[idx] = result;
-                this.toast('Сохранено', 'success');
+                if (idx >= 0 && result && !result._offline) this.monthlyCosts[idx] = result;
+                this.offToast(result, 'Сохранено');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -822,10 +872,10 @@ function app() {
 
         async copyMC(month) {
             try {
-                const result = await api(`/api/monthly-costs/${this.year}/${month}/copy-previous`, { method: 'POST' });
+                const result = await api(`/api/monthly-costs/${this.year}/${month}/copy-previous`, { method: 'POST', offline: { kind: 'generic' } });
                 const idx = this.monthlyCosts.findIndex(c => c.month === month);
-                if (idx >= 0 && result) this.monthlyCosts[idx] = result;
-                this.toast('Скопировано из прошлого месяца', 'success');
+                if (idx >= 0 && result && !result._offline) this.monthlyCosts[idx] = result;
+                this.offToast(result, 'Скопировано из прошлого месяца');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -869,8 +919,9 @@ function app() {
         async updateSalaryAmount(field, value) {
             try {
                 const v = parseFloat(value) || 0;
-                this.salary = await api(`/api/salary/amounts?year=${this.salaryYear}&month=${this.salaryMonth}&${field}=${v}`, { method: 'PUT' });
-                this.toast('Сохранено', 'success');
+                const r = await api(`/api/salary/amounts?year=${this.salaryYear}&month=${this.salaryMonth}&${field}=${v}`, { method: 'PUT', offline: { kind: 'generic' } });
+                if (r && !r._offline) this.salary = r;
+                this.offToast(r, 'Сохранено');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -883,10 +934,11 @@ function app() {
                     month: this.salaryMonth,
                     ...this.salaryPayForm,
                 };
-                this.salary = await api('/api/salary/payments', { method: 'POST', body: JSON.stringify(body) });
+                const r = await api('/api/salary/payments', { method: 'POST', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                if (r && !r._offline) this.salary = r;
                 this.showSalaryPayForm = false;
                 this.salaryPayForm = { date: new Date().toISOString().split('T')[0], amount: 0, payment_type: 'cash', notes: '' };
-                this.toast('Выплата добавлена', 'success');
+                this.offToast(r, 'Выплата добавлена');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -895,8 +947,9 @@ function app() {
         async deleteSalaryPayment(id) {
             if (!confirm('Удалить выплату?')) return;
             try {
-                this.salary = await api(`/api/salary/payments/${id}`, { method: 'DELETE' });
-                this.toast('Выплата удалена', 'success');
+                const r = await api(`/api/salary/payments/${id}`, { method: 'DELETE', offline: { kind: 'generic' } });
+                if (r && !r._offline) this.salary = r;
+                this.offToast(r, 'Выплата удалена');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -923,9 +976,10 @@ function app() {
             }
             try {
                 const body = { year: Number(m.year), month: Number(m.month), shift_date: !!m.shift_date };
-                this.salary = await api(`/api/salary/payments/${m.id}/move`, { method: 'PUT', body: JSON.stringify(body) });
+                const r = await api(`/api/salary/payments/${m.id}/move`, { method: 'PUT', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                if (r && !r._offline) this.salary = r;
                 this.showMovePay = false;
-                this.toast(`Выплата перенесена в ${this.monthNames[m.month - 1]} ${m.year}`, 'success');
+                this.offToast(r, `Выплата перенесена в ${this.monthNames[m.month - 1]} ${m.year}`);
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -956,10 +1010,11 @@ function app() {
                     month: this.salaryMonth,
                     ...this.salaryWorkForm,
                 };
-                this.salary = await api('/api/salary/works', { method: 'POST', body: JSON.stringify(body) });
+                const r = await api('/api/salary/works', { method: 'POST', body: JSON.stringify(body), offline: { kind: 'generic' } });
+                if (r && !r._offline) this.salary = r;
                 this.showWorkForm = false;
                 this.salaryWorkForm = { date: new Date().toISOString().split('T')[0], description: '', client: '', amount: 0 };
-                this.toast('Работа добавлена', 'success');
+                this.offToast(r, 'Работа добавлена');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -968,8 +1023,9 @@ function app() {
         async deleteSalaryWork(id) {
             if (!confirm('Удалить запись о работе?')) return;
             try {
-                this.salary = await api(`/api/salary/works/${id}`, { method: 'DELETE' });
-                this.toast('Запись удалена', 'success');
+                const r = await api(`/api/salary/works/${id}`, { method: 'DELETE', offline: { kind: 'generic' } });
+                if (r && !r._offline) this.salary = r;
+                this.offToast(r, 'Запись удалена');
             } catch (e) {
                 this.toast(e.message, 'error');
             }
@@ -1011,8 +1067,8 @@ function app() {
 
         async saveAdvance() {
             try {
-                await api('/api/advances', { method: 'POST', body: JSON.stringify(this.advForm) });
-                this.toast('Аванс создан', 'success');
+                const r = await api('/api/advances', { method: 'POST', body: JSON.stringify(this.advForm), offline: { kind: 'generic' } });
+                this.offToast(r, 'Аванс создан');
                 this.showAdvForm = false;
                 this.advForm = { client_id: '', date: new Date().toISOString().split('T')[0], amount: 0, notes: '' };
                 await this.loadAdvances();
@@ -1029,8 +1085,8 @@ function app() {
 
         async saveDeduction() {
             try {
-                await api(`/api/advances/${this.deductionAdvId}/deductions`, { method: 'POST', body: JSON.stringify(this.deductionForm) });
-                this.toast('Списание сохранено', 'success');
+                const r = await api(`/api/advances/${this.deductionAdvId}/deductions`, { method: 'POST', body: JSON.stringify(this.deductionForm), offline: { kind: 'generic' } });
+                this.offToast(r, 'Списание сохранено');
                 this.showDeductionModal = false;
                 await this.loadAdvances();
             } catch (e) {
@@ -1069,8 +1125,8 @@ function app() {
         async deleteAdvance(a) {
             if (!confirm('Удалить аванс ' + (a.client_name || '') + ' на ' + this.fmt(a.amount) + ' целиком (со всеми списаниями)?')) return;
             try {
-                await api(`/api/advances/${a.id}`, { method: 'DELETE' });
-                this.toast('Аванс удалён', 'success');
+                const r = await api(`/api/advances/${a.id}`, { method: 'DELETE', offline: { kind: 'generic' } });
+                this.offToast(r, 'Аванс удалён');
                 await this.loadAdvances();
             } catch (e) { this.toast(e.message, 'error'); }
         },
@@ -1242,10 +1298,14 @@ function app() {
             } catch (e) {}
         },
         async openCartridgeCard(cid) {
+            // устаревший ответ (пользователь уже открыл другую карточку) не должен её подменять
+            const seq = this._cardSeq = (this._cardSeq || 0) + 1;
             try {
-                this.cartCard = await api('/api/cartridges/card/' + cid);
+                const card = await api('/api/cartridges/card/' + cid);
+                if (seq !== this._cardSeq) return;
+                this.cartCard = card;
                 this.cartView = 'card';
-                this.showRefill = false; this.showNewCart = false;
+                this.showRefill = false;
                 this.selectedRefills = []; this.focusedCart = null; this.priceSource = ''; this.cartTransfer = false;
                 if (this.cartCard?.client_id) await this.loadCartDocs(this.cartCard.client_id);
                 this.addRecentCart({ cartridge_id: this.cartCard.cartridge_id, barcode: this.cartCard.barcode, model: this.cartCard.model, client: this.cartCard.client });
@@ -1258,16 +1318,20 @@ function app() {
             if (el) { try { window.JsBarcode(el, this.cartCard.barcode, { format: 'CODE128', width: 1.4, height: 32, fontSize: 11, margin: 0, displayValue: false }); } catch (e) {} }
         },
         async openCartridgeClientCard(clientId) {
+            const seq = this._cardSeq = (this._cardSeq || 0) + 1;
             try {
                 this.focusedCart = null;
-                this.cartCard = await api('/api/cartridges/client/' + clientId);
+                const card = await api('/api/cartridges/client/' + clientId);
+                if (seq !== this._cardSeq) return;
+                this.cartCard = card;
                 this.cartView = 'clients';
-                this.showRefill = false; this.showNewCart = false;
+                this.showRefill = false;
                 this.selectedRefills = [];
                 await this.loadCartDocs(clientId);
             } catch (e) { this.toast(e.message, 'error'); }
         },
         backFromCard() {
+            this._cardSeq = (this._cardSeq || 0) + 1;   // недогруженная карточка не должна открыться после «Назад»
             const wasSingle = this.cartCard?.single;
             this.cartCard = null; this.showRefill = false; this.selectedRefills = [];
             this.cartView = wasSingle ? 'search' : 'clients';
@@ -1282,11 +1346,12 @@ function app() {
         defaultWorker() { return this.cartRefs?.default_worker_id || ''; },
         openEditCart() {
             if (!this.cartCard?.single) return;
-            this.showEditCart = true; this.showRefill = false; this.showNewCart = false;
-            this.editCartClients = [];
+            this.showEditCart = true; this.showRefill = false;
+            this.editCartClients = []; this.editCartModels = [];
             this.editCartForm = {
                 barcode: this.cartCard.barcode || '',
                 model_id: this.cartCard.model_id || '',
+                model_name: this.cartCard.model || '',
                 client_id: this.cartCard.client_id || null,
                 client_name: this.cartCard.client || '',
                 is_eternal: !!this.cartCard.is_eternal,
@@ -1306,25 +1371,44 @@ function app() {
             this.editCartForm.client_id = c.client_id; this.editCartForm.client_name = c.client;
             this.editCartClients = [];
         },
+        // модель в форме редактирования — комбобокс по справочнику (ручной ввод сбрасывает выбор)
+        ecSearchModels() { this.editCartForm.model_id = ''; this.editCartModels = this.filterModels(this.editCartForm.model_name); },
+        pickEditCartModel(m) { this.editCartForm.model_id = m.id; this.editCartForm.model_name = m.name; this.editCartModels = []; },
+        // Enter в поле модели: точное совпадение → выбрать, иначе первая подсказка по подстроке. Сохранения отсюда нет.
+        ecModelEnter() {
+            if (!this.editCartForm.model_id && (this.editCartForm.model_name || '').trim()) {
+                const hit = this.exactModel(this.editCartForm.model_name) || this.substringModel(this.editCartForm.model_name, this.editCartModels);
+                if (hit) this.pickEditCartModel(hit);
+            }
+            this.editCartModels = [];
+        },
         async saveEditCart() {
-            if (!this.needOnline()) return;
             // владелец: выбранный из списка, либо найти по имени (как в работах/товаре)
             let clientId = this.editCartForm.client_id;
             if (!clientId && (this.editCartForm.client_name || '').trim()) {
                 clientId = await this._resolveClientId(this.editCartForm.client_name);
                 if (!clientId) return;
             }
+            // модель: точное совпадение со справочником берём по id; иначе шлём имя — сервер найдёт или создаст
+            let modelId = this.editCartForm.model_id || null;
+            let modelName = this.collapseSpaces(this.editCartForm.model_name);
+            if (!modelId && modelName) { const hit = this.exactModel(modelName); if (hit) { modelId = hit.id; modelName = hit.name; } }
+            const sendName = !modelId && !!modelName;
             try {
                 const body = {
                     barcode: (this.editCartForm.barcode || '').trim() || null,
-                    model_id: this.editCartForm.model_id || null,
+                    model_id: modelId,
+                    model_name: sendName ? modelName : null,
                     client_id: clientId || null,
                     is_eternal: !!this.editCartForm.is_eternal,
                     is_china: !!this.editCartForm.is_china,
                     remark: this.editCartForm.remark || null,
                 };
-                await api('/api/cartridges/' + this.cartCard.cartridge_id, { method: 'PUT', body: JSON.stringify(body) });
-                this.toast('Картридж изменён', 'success');
+                const mdl = modelId ? (this.cartRefs?.models || []).find(m => m.id === modelId) : null;
+                const res = await api('/api/cartridges/' + this.cartCard.cartridge_id, { method: 'PUT', body: JSON.stringify(body),
+                    offline: { kind: 'cart_edit', id: this.cartCard.cartridge_id, clientId, clientName: (this.editCartForm.client_name || '').trim(), model: mdl ? mdl.name : null } });
+                if (res && !res._offline && (sendName || res.created_model)) await this.loadCartRefs();   // новая модель → обновить справочник
+                this.offToast(res, 'Картридж изменён');
                 this.showEditCart = false;
                 await this.reloadCard();
             } catch (e) { this.toast(e.message, 'error'); }
@@ -1333,14 +1417,14 @@ function app() {
         // + Заправка на текущем картридже — умный префилл из последней заправки (тип/мастер/цена)
         startRefillCard() {
             const last = (this.cartCard?.refills || [])[0];
-            this.showRefill = true; this.showNewCart = false; this.priceSource = '';
+            this.showRefill = true; this.priceSource = '';
             this.refillForm = { id: null, cartridge_id: this.cartCard?.cartridge_id, date: this.todayStr(),
                 spec_type_id: last?.spec_type_id || 1, worker_id: last?.worker_id || this.defaultWorker(), defect_id: '', remark: '', price: '' };
             this.prefillRefillPrice(); this.scrollToForm();
         },
         // быстрый повтор по конкретному картриджу (из карточки клиента/баннера)
         quickRepeat(cartId) {
-            this.showRefill = true; this.showNewCart = false; this.priceSource = '';
+            this.showRefill = true; this.priceSource = '';
             this.refillForm = { id: null, cartridge_id: cartId, date: this.todayStr(), spec_type_id: 1, worker_id: this.defaultWorker(), defect_id: '', remark: '', price: '' };
             this.prefillRefillPrice(); this.scrollToForm();
         },
@@ -1364,7 +1448,7 @@ function app() {
             setTimeout(() => { root.innerHTML = ''; }, 800);
         },
         startRefill() {
-            this.showRefill = true; this.showNewCart = false; this.priceSource = '';
+            this.showRefill = true; this.priceSource = '';
             this.refillForm = { id: null, cartridge_id: '', date: this.todayStr(), spec_type_id: 1, worker_id: this.defaultWorker(), defect_id: '', remark: '', price: '' };
             this.scrollToForm();
         },
@@ -1383,11 +1467,12 @@ function app() {
             if (c && c.last_price != null) { this.refillForm.price = c.last_price; this.priceSource = 'последняя · ' + this.fmt(c.last_price); }
         },
         // Сохранить заправку И сразу провести: 'cash' (касса) / 'invoice' (счёт)
-        async saveRefillAndPay(payKind) {
+        // повторное нажатие, пока первое не закончилось, не создаёт дубль
+        saveRefillAndPay(payKind) { return this._once('refillPay', () => this._saveRefillAndPay(payKind)); },
+        async _saveRefillAndPay(payKind) {
             if (this.refillForm.id) { await this.saveRefill(); return; }  // редактирование — обычное сохранение
             const cid = Number(this.refillForm.cartridge_id);
             if (!cid) { this.toast('Картридж не выбран', 'error'); return; }
-            if (cid < 0) { this.toast('Новый картридж ещё не синхронизирован — сначала онлайн', 'error'); return; }
             const body = {
                 date: this.refillForm.date,
                 spec_type_id: Number(this.refillForm.spec_type_id) || 1,
@@ -1409,7 +1494,7 @@ function app() {
                 const ids = [newId];
                 if (payKind === 'invoice') {
                     const r2 = await api('/api/documents', { method: 'POST', body: JSON.stringify({ client_id: this.cartCard.client_id, refill_ids: ids, date: this.todayStr() }),
-                        offline: { kind: 'invoice', client: 'cart', clientId: this.cartCard.client_id, ids } });
+                        offline: { kind: 'invoice', client: 'cart', clientId: this.cartCard.client_id, cartCardId: cardId, ids } });
                     this.toast('Заправка + счёт ✓', 'success');
                     await this.reloadCard();
                     if (r2 && r2.id) await this.openDoc(r2.id);
@@ -1418,7 +1503,7 @@ function app() {
                 }
                 const tr = this.cartTransfer;
                 const res2 = await api('/api/documents/cash', { method: 'POST', body: JSON.stringify({ client_id: this.cartCard.client_id, refill_ids: ids, date: this.todayStr(), transfer: tr }),
-                    offline: { kind: 'cash', client: 'cart', clientId: this.cartCard.client_id, ids } });
+                    offline: { kind: 'cash', client: 'cart', clientId: this.cartCard.client_id, cartCardId: cardId, ids } });
                 const chek = res2 && res2.doc_number ? ' · чек №' + res2.doc_number : '';
                 this.toast((tr ? 'Заправка ✓ перевод Коле' : 'Заправка ✓ в кассу') + chek, 'success');
                 this.cartTransfer = false;
@@ -1459,7 +1544,7 @@ function app() {
             } catch (e) { this.toast(e.message, 'error'); }
         },
         editRefill(r) {
-            this.showRefill = true; this.showNewCart = false; this.priceSource = '';
+            this.showRefill = true; this.priceSource = '';
             this.refillForm = {
                 id: r.id, cartridge_id: r.cartridge_id, date: (r.date || '').slice(0, 10),
                 spec_type_id: r.spec_type_id || 1,
@@ -1468,7 +1553,9 @@ function app() {
             };
             this.scrollToForm();
         },
-        async saveRefill() {
+        // повторное нажатие, пока первое не закончилось, не создаёт дубль
+        saveRefill() { return this._once('refill', () => this._saveRefill()); },
+        async _saveRefill() {
             if (!this.refillForm.cartridge_id) { this.toast('Выберите картридж', 'error'); return; }
             try {
                 const body = {
@@ -1499,6 +1586,7 @@ function app() {
             } catch (e) { this.toast(e.message, 'error'); }
         },
         async deleteRefill(r) {
+            if (r.is_billed) { this.toast('Заправка уже в документе — сначала удалите документ', 'error'); return; }
             if (!confirm('Удалить заправку от ' + this.formatDate(r.date) + '?')) return;
             try {
                 await api('/api/cartridges/refills/' + r.id, { method: 'DELETE',
@@ -1507,23 +1595,187 @@ function app() {
                 await this.reloadCard();
             } catch (e) { this.toast(e.message, 'error'); }
         },
-        async createCartForClient() {
-            if (!this.cartCard) return;
+        // ───────── справочник моделей: общие помощники для модалки и формы редактирования ─────────
+        collapseSpaces(s) { return (s || '').trim().replace(/\s+/g, ' '); },
+        normModel(s) { return this.collapseSpaces(s).toLowerCase(); },
+        // точное совпадение по имени без учёта регистра и лишних пробелов
+        exactModel(name) {
+            const nm = this.normModel(name);
+            if (!nm) return null;
+            return (this.cartRefs?.models || []).find(m => this.normModel(m.name) === nm) || null;
+        },
+        // янтарная подсказка «Новая модель»: текст есть, выбора нет, точного совпадения нет
+        isNewModelName(name, modelId) { return !modelId && !!(name || '').trim() && !this.exactModel(name); },
+        // первая подсказка, где введённый текст — ПОДСТРОКА имени (уровни 0/1 filterModels). Совпадение только
+        // по цифрам («Canon 052» ↔ «Xerox 3052») по Enter не подставляем: это, скорее всего, новая модель
+        substringModel(name, list) {
+            const s = this.normModel(name);
+            if (!s) return null;
+            return (list || []).find(m => this.normModel(m.name).includes(s)) || null;
+        },
+        // подсказки: точное → подстрока → совпадение по цифрам («CE-285» ↔ «CE285A»); популярные выше; до 12
+        filterModels(q) {
+            const s = this.normModel(q);
+            if (!s) return [];
+            const digits = s.replace(/\D/g, '');
+            const scored = [];
+            for (const m of (this.cartRefs?.models || [])) {
+                const n = this.normModel(m.name);
+                let tier;
+                if (n === s) tier = 0;
+                else if (n.includes(s)) tier = 1;
+                else if (digits && n.replace(/\D/g, '').includes(digits)) tier = 2;
+                else continue;
+                scored.push({ m, tier });
+            }
+            scored.sort((a, b) => a.tier - b.tier
+                || (Number(b.m.count) || 0) - (Number(a.m.count) || 0)
+                || String(a.m.name).localeCompare(String(b.m.name), 'ru'));
+            return scored.slice(0, 12).map(x => x.m);
+        },
+
+        // ───────── МОДАЛКА «Новый картридж» (единая точка заведения) ─────────
+        // prefill: { client_id, client_name, barcode, model_id, model_name }
+        openNewCart(prefill) {
+            const p = prefill || {};
+            this.showEditCart = false;
+            this.newCartForm = {
+                client_id: p.client_id || null, client_name: p.client_name || '',
+                model_id: p.model_id || null, model_name: p.model_name || '',
+                barcode: p.barcode || '', is_china: false, remark: '',
+            };
+            this.ncClients = []; this.ncSaving = false;
+            this.ncModels = (this.newCartForm.model_name && !this.newCartForm.model_id) ? this.filterModels(this.newCartForm.model_name) : [];
+            this.showNewCartModal = true;
+            this.ncFocusFirstEmpty();
+        },
+        hideNewCart() { this.showNewCartModal = false; this.ncClients = []; this.ncModels = []; },
+        // есть ли ответ этого API-пути в кэше SW (tp-api) — можно ли открыть экран офлайн без ошибки
+        async _apiCached(path) {
             try {
-                const mdl = (this.cartRefs?.models || []).find(m => m.id === Number(this.newCart.model_id));
-                const bc = (this.newCart.barcode || '').trim();
-                const res = await api('/api/cartridges', { method: 'POST', body: JSON.stringify({
-                    client_id: this.cartCard.client_id, model_id: this.newCart.model_id || null, barcode: bc || null,
-                }), offline: { kind: 'cart_add', clientId: this.cartCard.client_id, model_id: this.newCart.model_id || null, model: mdl ? mdl.name : '', barcode: bc || null } });
-                this.toast('Картридж добавлен: ' + res.barcode, 'success');
-                this.showNewCart = false;
-                this.newCart = { model_id: '', barcode: '' };
-                await this.reloadCard();
-                // pre-select the new cartridge for an immediate refill
-                this.showRefill = true; this.priceSource = '';
-                this.refillForm = { id: null, cartridge_id: res.id, date: this.todayStr(), spec_type_id: 1, worker_id: this.defaultWorker(), defect_id: '', remark: '', price: '' };
-                this.prefillRefillPrice(); this.scrollToForm();
-            } catch (e) { this.toast(e.message, 'error'); }
+                if (!('caches' in window)) return false;
+                const c = await caches.open('tp-api');
+                return !!(await c.match(location.origin + path));
+            } catch (e) { return false; }
+        },
+        // Отмена / Esc / клик по фону: следующий скан должен снова идти в строку поиска
+        closeNewCart() {
+            this.hideNewCart();
+            if (this.page === 'cartridges' && this.cartView === 'search') this.focusScan();
+        },
+        // из «Картридж не найден»: код → в штрих-код; точное имя модели → модель; иначе пустая форма
+        newCartFromScan() {
+            const q = (this.cartScan || '').trim();
+            if (/^(tpr)?\s*\d[\d\s.\-]*$/i.test(q)) { this.openNewCart({ barcode: q }); return; }
+            const hit = this.exactModel(q);
+            this.openNewCart(hit ? { model_id: hit.id, model_name: hit.name } : {});
+        },
+        ncFocus(id) { this.$nextTick(() => { const el = document.getElementById(id); if (el) el.focus(); }); },
+        // фокус в первое пустое поле: клиент → штрих-код → модель (сканер печатает код и Enter)
+        ncFocusFirstEmpty() {
+            const f = this.newCartForm;
+            if (!f.client_id && !(f.client_name || '').trim()) this.ncFocus('nc-client');
+            else if (!(f.barcode || '').trim()) this.ncFocus('nc-barcode');
+            else this.ncFocus('nc-model');
+        },
+        async ncSearchClients() {
+            this.newCartForm.client_id = null;   // ручной ввод сбрасывает выбор
+            const q = (this.newCartForm.client_name || '').trim();
+            if (!q) { this.ncClients = []; return; }
+            try { this.ncClients = await api('/api/cartridges/clients?q=' + encodeURIComponent(q)) || []; }
+            catch (e) { this.ncClients = []; }
+        },
+        ncPickClient(c) {
+            this.newCartForm.client_id = c.client_id; this.newCartForm.client_name = c.client;
+            this.ncClients = [];
+            this.ncFocus((this.newCartForm.barcode || '').trim() ? 'nc-model' : 'nc-barcode');
+        },
+        // Enter у клиента: первая подсказка, если ещё не выбран; дальше — штрих-код или модель. Не сохраняет.
+        ncClientEnter() {
+            if (!this.newCartForm.client_id && this.ncClients.length) { this.ncPickClient(this.ncClients[0]); return; }
+            this.ncFocus((this.newCartForm.barcode || '').trim() ? 'nc-model' : 'nc-barcode');
+        },
+        ncSearchModels() { this.newCartForm.model_id = null; this.ncModels = this.filterModels(this.newCartForm.model_name); },
+        ncPickModel(m) {
+            this.newCartForm.model_id = m.id; this.newCartForm.model_name = m.name; this.ncModels = [];
+            this.ncFocus('nc-barcode');
+        },
+        // Enter у модели: скан, попавший в это поле, уходит в штрих-код; точное совпадение → выбрать, иначе первая
+        // подсказка по подстроке (совпадение лишь по цифрам не подставляем — введённый текст остаётся новой моделью).
+        // Сохранения отсюда нет — только из поля штрих-кода или кнопкой (защита от «Pantum 211TPR005300»).
+        ncModelEnter() {
+            const f = this.newCartForm;
+            const scan = /^(.*?)(TPR\s*\d{4,})\s*$/i.exec(f.model_name || '');
+            if (scan && !(f.barcode || '').trim()) {
+                f.barcode = scan[2].replace(/\s+/g, '').toUpperCase();
+                f.model_name = scan[1].trim(); f.model_id = null;
+                this.ncModels = this.filterModels(f.model_name);
+                if (!f.model_name) { this.ncFocus('nc-model'); return; }
+            }
+            if (!f.model_id && (f.model_name || '').trim()) {
+                const hit = this.exactModel(f.model_name) || this.substringModel(f.model_name, this.ncModels);
+                if (hit) { this.ncPickModel(hit); return; }
+            }
+            this.ncModels = [];
+            this.ncFocus('nc-barcode');
+        },
+        // Enter у штрих-кода — всегда сохранить (сканер шлёт код + Enter; модель можно оставить пустой
+        // и дописать позже через «Изменить»). Переброс в модель тут создавал кольцо без выхода с клавиатуры.
+        ncBarcodeEnter() { this.saveNewCart(); },
+        async saveNewCart() {
+            if (this.ncSaving) return;
+            const f = this.newCartForm;
+            const clientName = (f.client_name || '').trim();
+            let clientId = f.client_id ? Number(f.client_id) : null;
+            let modelId = f.model_id ? Number(f.model_id) : null;
+            let modelName = this.collapseSpaces(f.model_name);
+            const barcode = (f.barcode || '').trim();
+            const remark = (f.remark || '').trim();
+            if (!clientId && !clientName) { this.toast('Укажите владельца картриджа', 'error'); this.ncFocus('nc-client'); return; }
+            // модель: точное совпадение со справочником резолвим здесь — иначе теряется офлайн-путь
+            if (!modelId && modelName) { const hit = this.exactModel(modelName); if (hit) { modelId = hit.id; modelName = hit.name; } }
+            const newModel = !modelId && !!modelName;
+            this.ncSaving = true;
+            try {
+                // предпроверка занятости кода (онлайн): дубль показываем сразу и открываем его карточку
+                if (barcode) {   // без связи проверка идёт по офлайн-справочнику
+                    try {
+                        const r = await api('/api/cartridges/by-barcode?code=' + encodeURIComponent(barcode));
+                        const key = c => (c || '').replace(/\D/g, '').replace(/^0+/, '') || '0';
+                        const hasDigits = /\d/.test(barcode);
+                        const hit = (r?.matches || []).find(m => (hasDigits && key(m.barcode) === key(barcode)) || (m.barcode || '').toLowerCase() === barcode.toLowerCase());
+                        if (hit) {
+                            this.toast('Штрих-код ' + hit.barcode + ' уже занят: ' + (hit.model || 'картридж') + ' — ' + (hit.client || 'без клиента'), 'error');
+                            this.hideNewCart();
+                            await this.openCartridgeCard(hit.cartridge_id);
+                            return;
+                        }
+                    } catch (e) { /* нет сети / 503 — идём дальше, серверная проверка подстрахует */ }
+                }
+                if (!clientId) { clientId = await this._resolveClientId(clientName); if (!clientId) return; }
+                const body = {
+                    client_id: clientId, model_id: modelId, model_name: modelId ? null : (modelName || null),
+                    barcode: barcode || null, is_china: !!f.is_china, remark: remark || null,
+                };
+                // без связи — в очередь (новую модель сервер найдёт/создаст по имени при отправке)
+                const opts = { method: 'POST', body: JSON.stringify(body),
+                    offline: { kind: 'cart_add', clientId, model_id: modelId, model: modelName || '', barcode: barcode || null } };
+                const res = await api('/api/cartridges', opts);
+                if (res && res._offline) {
+                    this.hideNewCart();
+                    this.toast('Картридж заведён без связи — уйдёт на сервер, когда появится интернет', 'info');
+                    await this.openCartridgeCard(res.id);
+                    if (this.cartCard?.single && this.cartCard.cartridge_id === res.id) this.startRefillCard();
+                    return;
+                }
+                if (newModel || (res && res.created_model)) await this.loadCartRefs();   // новая модель → в справочник
+                this.toast('Картридж ' + (res.barcode || '') + ' добавлен', 'success');
+                this.hideNewCart();
+                await this.openCartridgeCard(res.id);
+                if (this.cartCard?.single && this.cartCard.cartridge_id === res.id) this.startRefillCard();
+            } catch (e) {
+                this.toast(e?.message || 'Ошибка', 'error');
+            } finally { this.ncSaving = false; }
         },
 
         // ───────── печать листа штрих-кодов на самоклейку ─────────
@@ -1615,13 +1867,15 @@ function app() {
             if (this.allUnbilledSelected()) this.selectedRefills = [];
             else this.selectedRefills = this.unbilledRefills().map(r => r.id);
         },
-        async createInvoice() {
+        // повторное нажатие, пока первое не закончилось, не создаёт дубль
+        createInvoice() { return this._once('invoice', () => this._createInvoice()); },
+        async _createInvoice() {
             if (!this.selectedRefills.length) { this.toast('Не выбрано ни одной заправки', 'error'); return; }
             try {
                 const ids = this.selectedRefills.slice();
                 const res = await api('/api/documents', { method: 'POST', body: JSON.stringify({
                     client_id: this.cartCard.client_id, refill_ids: ids, date: this.todayStr(),
-                }), offline: { kind: 'invoice', client: 'cart', clientId: this.cartCard.client_id, ids } });
+                }), offline: { kind: 'invoice', client: 'cart', clientId: this.cartCard.client_id, cartCardId: (this.cartCard.single ? this.cartCard.cartridge_id : null), ids } });
                 this.toast(res._offline ? 'Счёт создан (офлайн — номер после синхронизации)' : 'Счёт создан', 'success');
                 this.selectedRefills = [];
                 await this.reloadCard();
@@ -1642,53 +1896,64 @@ function app() {
             } catch (e) { this.toast(e.message, 'error'); }
         },
         closeDoc() { this.showDoc = false; this.doc = null; },
+        // строки документа считаем на месте — без связи изменения ложатся в кэш и уходят в очередь
+        _docItemsPlain(items) { return JSON.parse(JSON.stringify(items || [])); },
+        _docSum(items) { return Math.round((items || []).reduce((s, x) => s + (Number(x.total) || 0), 0) * 100) / 100; },
         async saveDocItemPrice(item) {
-            if (!this.needOnline()) return;
+            const qty = Number(item.qty) || 1, price = Number(item.price) || 0;
+            item.total = Math.round(qty * price * 100) / 100;
+            const items = this._docItemsPlain(this.doc.items);
+            const total = this._docSum(items);
             try {
                 const res = await api('/api/documents/' + this.doc.id + '/items/' + item.id,
-                    { method: 'PUT', body: JSON.stringify({ name: item.name, price: Number(item.price) || 0, qty: Number(item.qty) || 1 }) });
-                item.total = res.item_total;
-                this.doc.total = res.doc_total;
-            } catch (e) { this.toast(e.message, 'error'); }
+                    { method: 'PUT', body: JSON.stringify({ name: item.name, price, qty }),
+                      offline: { kind: 'doc_patch', docId: this.doc.id, clientId: this.doc.client_id, patch: { items, total } } });
+                if (res && !res._offline) { item.total = res.item_total; this.doc.total = res.doc_total; }
+                else this.doc.total = total;
+            } catch (e) { this.toast(e.message, 'error'); await this.openDoc(this.doc.id); }
         },
         async addDocItem() {
-            if (!this.needOnline()) return;
             const name = (this.docNewItem.name || '').trim();
             if (!name) { this.toast('Укажите наименование', 'error'); return; }
+            const qty = Number(this.docNewItem.qty) || 1, price = Number(this.docNewItem.price) || 0;
+            const items = this._docItemsPlain(this.doc.items);
+            items.push({ kind: (items[0] && items[0].kind) || 'goods', name, unit: 'шт', qty, price, total: Math.round(qty * price * 100) / 100, _pendingTemp: true });
             try {
-                await api('/api/documents/' + this.doc.id + '/items', { method: 'POST', body: JSON.stringify({
-                    name, qty: Number(this.docNewItem.qty) || 1, price: Number(this.docNewItem.price) || 0 }) });
+                await api('/api/documents/' + this.doc.id + '/items', { method: 'POST', body: JSON.stringify({ name, qty, price }),
+                    offline: { kind: 'doc_item_add', docId: this.doc.id, clientId: this.doc.client_id, patch: { items, total: this._docSum(items) } } });
                 this.docNewItem = { name: '', qty: 1, price: '' };
                 await this.openDoc(this.doc.id);
             } catch (e) { this.toast(e.message, 'error'); }
         },
         async deleteDocItem(item) {
-            if (!this.needOnline()) return;
             if (!confirm('Удалить позицию «' + item.name + '»?')) return;
+            const items = this._docItemsPlain(this.doc.items).filter(x => x.id !== item.id);
             try {
-                await api('/api/documents/' + this.doc.id + '/items/' + item.id, { method: 'DELETE' });
+                await api('/api/documents/' + this.doc.id + '/items/' + item.id, { method: 'DELETE',
+                    offline: { kind: 'doc_item_del', id: item.id, docId: this.doc.id, clientId: this.doc.client_id, patch: { items, total: this._docSum(items) } } });
                 await this.openDoc(this.doc.id);
-            } catch (e) { this.toast(e.message, 'error'); }
+            } catch (e) { this.toast(e.message, 'error'); await this.openDoc(this.doc.id); }
         },
         async applyDocDate() {
-            if (!this.needOnline()) return;
             const d = (this.docDateEdit || '').slice(0, 10);
             const cur = (this.doc.date || '').slice(0, 10);
             if (!d || d === cur) return;
             if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) { this.toast('Неверная дата', 'error'); return; }
             try {
-                await api('/api/documents/' + this.doc.id, { method: 'PUT', body: JSON.stringify({ date: d }) });
+                const r = await api('/api/documents/' + this.doc.id, { method: 'PUT', body: JSON.stringify({ date: d }),
+                    offline: { kind: 'doc_patch', docId: this.doc.id, clientId: this.doc.client_id, patch: { date: d } } });
                 await this.openDoc(this.doc.id);
-                this.toast('Дата счёта изменена на ' + this.formatDate(d), 'success');
+                this.offToast(r, 'Дата счёта изменена на ' + this.formatDate(d));
             } catch (e) { this.toast(e.message, 'error'); }
         },
         async reissueDoc() {
-            if (!this.needOnline()) return;
             if (!confirm('Перевыпустить документ? Будет присвоен новый номер и сегодняшняя дата.')) return;
             try {
-                const r = await api('/api/documents/' + this.doc.id + '/reissue', { method: 'PUT' });
+                const r = await api('/api/documents/' + this.doc.id + '/reissue', { method: 'PUT',
+                    offline: { kind: 'doc_patch', docId: this.doc.id, clientId: this.doc.client_id, patch: { date: this.todayStr() } } });
                 await this.openDoc(this.doc.id);
-                this.toast('Перевыпущен: №' + (r.number || ''), 'success');
+                if (r && r._offline) this.toast('Перевыпуск выполнится, когда появится связь: номер присвоит сервер', 'info');
+                else this.toast('Перевыпущен: №' + ((r && r.number) || ''), 'success');
             } catch (e) { this.toast(e.message, 'error'); }
         },
         // поиск документа по номеру счёта
@@ -1719,7 +1984,9 @@ function app() {
         removeWorkRow(i) { if (this.workForm.rows.length > 1) this.workForm.rows.splice(i, 1); },
         workRowsTotal() { return (this.workForm.rows || []).reduce((s, r) => s + (Number(r.price) || 0), 0); },
         // сохранить ВСЕ позиции как отдельные работы клиента, затем открыть карточку
-        async saveWorkNew() {
+        // повторное нажатие, пока первое не закончилось, не создаёт дубль
+        saveWorkNew() { return this._once('workNew', () => this._saveWorkNew()); },
+        async _saveWorkNew() {
             const rows = (this.workForm.rows || []).filter(r => (r.title || '').trim());
             if (!rows.length) { this.toast('Добавьте хотя бы одну работу', 'error'); return; }
             let clientId = this.workForm.client_id;
@@ -1765,9 +2032,13 @@ function app() {
                 const exact = hits.find(c => (c.client || '').trim().toLowerCase() === name.toLowerCase());
                 if (exact) return exact.client_id;
             } catch (e) {}
-            if (!this.needOnline()) { this.toast('Новый клиент создаётся только онлайн', 'error'); return null; }
-            try { const c = await api('/api/clients', { method: 'POST', body: JSON.stringify({ name }) }); return c.id; }
-            catch (e) { this.toast(e.message, 'error'); return null; }
+            // без связи клиент заводится с временным id и уходит на сервер первым в очереди
+            try {
+                const c = await api('/api/clients', { method: 'POST', body: JSON.stringify({ name }), offline: { kind: 'client_add' } });
+                if (!c || c.id == null) return null;
+                if (!(this.clients || []).some(x => x.id === c.id)) this.clients.push(c);
+                return c.id;
+            } catch (e) { this.toast(e.message, 'error'); return null; }
         },
         async openWorkCard(clientId) {
             try {
@@ -1817,6 +2088,7 @@ function app() {
             } catch (e) { this.toast(e.message, 'error'); }
         },
         async deleteWork(w) {
+            if (w.is_billed) { this.toast('Работа уже в документе — сначала удалите документ', 'error'); return; }
             if (!confirm('Удалить работу «' + w.title + '»?')) return;
             try {
                 await api('/api/works/' + w.id, { method: 'DELETE',
@@ -1847,7 +2119,15 @@ function app() {
         },
 
         // ───────── документы: на основании / провести / оплата / удаление / печать ─────────
-        needOnline() { if (!navigator.onLine) { this.toast('Действие доступно только онлайн', 'error'); return false; } return true; },
+        async _once(key, fn) {
+            this._inflight = this._inflight || {};
+            if (this._inflight[key]) return;
+            this._inflight[key] = true;
+            try { return await fn(); } finally { this._inflight[key] = false; }
+        },
+        needOnline() { if (!this.online) { this.toast('Нет связи с сервером — это действие доступно только онлайн', 'error'); return false; } return true; },
+        // тост после записи: офлайн-вариант говорит, что уйдёт на сервер позже
+        offToast(r, msg) { this.toast(r && r._offline ? msg + ' — без связи, отправится, когда появится интернет' : msg, r && r._offline ? 'info' : 'success'); },
         docIsGoods() { const it = this.doc?.items || []; return it.length > 0 && it.every(x => x.kind === 'goods'); },
         async deriveDoc(type) {
             const ex = (this.doc?.children || []).find(c => c.doc_type === type);
@@ -1873,19 +2153,30 @@ function app() {
             } catch (e) { if (!silent) this.toast(e.message, 'error'); return false; }
         },
         async markDocPaid() {
-            if (!this.needOnline()) return;
             try {
-                await api('/api/documents/' + this.doc.id + '/mark-paid', { method: 'PUT' });
-                this.toast('Отмечено как оплачено', 'success');
+                const r = await api('/api/documents/' + this.doc.id + '/mark-paid', { method: 'PUT',
+                    offline: { kind: 'doc_patch', docId: this.doc.id, clientId: this.doc.client_id, patch: { is_paid: true } } });
+                this.offToast(r, 'Отмечено как оплачено');
                 await this.openDoc(this.doc.id);
             } catch (e) { this.toast(e.message, 'error'); }
         },
+        // ошибочно отметили оплату (в ЦРМ или ботом «о N») — счёт снова становится долгом
+        async markDocUnpaid() {
+            if (!confirm('Снять оплату со счёта №' + (this.doc?.number || '') + '? Счёт снова станет долгом.')) return;
+            try {
+                const r = await api('/api/documents/' + this.doc.id + '/mark-unpaid', { method: 'PUT',
+                    offline: { kind: 'doc_patch', docId: this.doc.id, clientId: this.doc.client_id, patch: { is_paid: false } } });
+                this.offToast(r, 'Оплата снята — счёт снова в долгах');
+                await this.openDoc(this.doc.id);
+                this.loadDebtCount();
+            } catch (e) { this.toast(e.message, 'error'); }
+        },
         async removeDebt() {
-            if (!this.needOnline()) return;
             if (!confirm('Убрать запись из ЦРМ по этому счёту? Документ останется, позиции — выписанными.')) return;
             try {
-                await api('/api/documents/' + this.doc.id + '/remove-debt', { method: 'PUT' });
-                this.toast('Запись убрана из ЦРМ', 'success');
+                const r = await api('/api/documents/' + this.doc.id + '/remove-debt', { method: 'PUT',
+                    offline: { kind: 'doc_patch', docId: this.doc.id, clientId: this.doc.client_id, patch: { order_id: null, is_paid: false } } });
+                this.offToast(r, 'Запись убрана из ЦРМ');
                 await this.openDoc(this.doc.id);
             } catch (e) { this.toast(e.message, 'error'); }
         },
@@ -1895,15 +2186,15 @@ function app() {
             if (this.goodsCard) await this.openGoodsCard(this.goodsCard.client_id);
         },
         async deleteDoc() {
-            if (!this.needOnline()) return;
             const derived = !!this.doc?.parent_id;
             const msg = derived ? 'Удалить этот документ?'
                 : 'Удалить счёт и все связанные документы? Позиции (заправки/работы/товар) вернутся в невыписанные, запись из ЦРМ уберётся.';
             if (!confirm(msg)) return;
             try {
                 const parentId = this.doc?.parent_id;
-                await api('/api/documents/' + this.doc.id, { method: 'DELETE' });
-                this.toast('Удалено', 'success');
+                const r = await api('/api/documents/' + this.doc.id, { method: 'DELETE',
+                    offline: { kind: 'doc_del', id: this.doc.id, clientId: this.doc.client_id, parentId: parentId || null } });
+                this.offToast(r, 'Удалено');
                 if (derived && parentId) { await this.openDoc(parentId); }
                 else { this.closeDoc(); }
                 await this._reloadActiveCard();
@@ -2042,7 +2333,9 @@ function app() {
             if (g.last_price != null) row.price = g.last_price;
             this.goodsCatalog = []; this.activeGoodsRow = -1;
         },
-        async saveSaleNew() {
+        // повторное нажатие, пока первое не закончилось, не создаёт дубль
+        saveSaleNew() { return this._once('saleNew', () => this._saveSaleNew()); },
+        async _saveSaleNew() {
             const rows = (this.saleForm.rows || []).filter(r => (r.name || '').trim());
             if (!rows.length) { this.toast('Добавьте хотя бы один товар', 'error'); return; }
             let clientId = this.saleForm.client_id;
@@ -2119,6 +2412,7 @@ function app() {
             } catch (e) { this.toast(e.message, 'error'); }
         },
         async deleteSale(s) {
+            if (s.is_billed) { this.toast('Товар уже в документе — сначала удалите документ', 'error'); return; }
             if (!confirm('Удалить «' + s.name + '»?')) return;
             try { await api('/api/goods/sale/' + s.id, { method: 'DELETE',
                     offline: { kind: 'sale_del', clientId: this.goodsCard.client_id, id: s.id } }); this.toast('Удалено', 'success'); await this.openGoodsCard(this.goodsCard.client_id); }
@@ -2213,7 +2507,9 @@ function app() {
         fabGoods() { this.goodsCard = null; this.goTo('goods'); },
 
         // наличная выписка (Документ не нужен → доход в CRM)
-        async createCashRefills() {
+        // повторное нажатие, пока первое не закончилось, не создаёт дубль
+        createCashRefills() { return this._once('cashRefills', () => this._createCashRefills()); },
+        async _createCashRefills() {
             if (!this.selectedRefills.length) { this.toast('Не выбрано ни одной заправки', 'error'); return; }
             const total = (this.cartCard?.refills || []).filter(r => this.selectedRefills.includes(r.id)).reduce((s, r) => s + (Number(r.price) || 0), 0);
             const tr = this.cartTransfer;
@@ -2223,7 +2519,7 @@ function app() {
             try {
                 const ids = this.selectedRefills.slice();
                 const res2 = await api('/api/documents/cash', { method: 'POST', body: JSON.stringify({ client_id: this.cartCard.client_id, refill_ids: ids, date: this.todayStr(), transfer: tr }),
-                    offline: { kind: 'cash', client: 'cart', clientId: this.cartCard.client_id, ids } });
+                    offline: { kind: 'cash', client: 'cart', clientId: this.cartCard.client_id, cartCardId: (this.cartCard.single ? this.cartCard.cartridge_id : null), ids } });
                 const chek = res2 && res2.doc_number ? ' · товарный чек №' + res2.doc_number : '';
                 this.toast((tr ? ('Перевод записан, в зарплату Коле: ' + total + ' ₽') : ('Внесено в кассу (CRM): ' + total + ' ₽')) + chek, 'success');
                 this.selectedRefills = []; this.cartTransfer = false;
@@ -2302,7 +2598,7 @@ function app() {
         connectWS() {
             const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
             const token = localStorage.getItem(TOKEN_KEY);
-            if (!token || !navigator.onLine) return;
+            if (!token || !this.online) return;
             try {
                 this.ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
                 this.ws.onmessage = (e) => {
@@ -2392,12 +2688,17 @@ function app() {
             return new Date().toISOString().split('T')[0];
         },
 
-        toast(message, type = 'info') {
+        // ms — время показа; длинные сообщения (отказы сервера после синка) держим дольше
+        toast(message, type = 'info', ms = 3000) {
+            // без связи «Ошибка загрузки…» пугает зря: данные просто ещё не загружались на этом компьютере
+            if (type === 'error' && !this.online && /^(Ошибка загрузки|Ошибка поиска|Нет связи с сервером$)/.test(String(message || ''))) {
+                message = 'Нет связи — этот список обновится, когда появится интернет'; type = 'info';
+            }
             const id = ++this.toastId;
             this.toasts.push({ id, message, type });
             setTimeout(() => {
                 this.toasts = this.toasts.filter(t => t.id !== id);
-            }, 3000);
+            }, ms);
         },
     };
 }

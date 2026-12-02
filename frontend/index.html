@@ -91,7 +91,7 @@
     </style>
 </head>
 <body class="font-sans bg-gray-50 dark:bg-slate-900 text-gray-900 dark:text-gray-100 min-h-screen"
-      x-data="app()" x-init="init()" x-cloak
+      x-data="app()" x-cloak
       @keydown.window="handleKey($event)">
 
 <!-- ═══════════════ SIDEBAR (DESKTOP) ═══════════════ -->
@@ -175,18 +175,35 @@
                 <kbd class="hidden sm:inline ml-auto text-xs bg-gray-200 dark:bg-slate-600 px-1.5 py-0.5 rounded">Ctrl+K</kbd>
             </button>
             <div class="flex items-center gap-2 ml-auto">
-                <!-- Оффлайн / синхронизация -->
-                <button x-show="!online || pending > 0 || syncing" x-cloak @click="online && TP && TP.flush()"
-                        :title="online ? 'Нажмите, чтобы синхронизировать' : 'Нет связи — изменения сохраняются и отправятся автоматически'"
-                        class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition"
-                        :class="!online ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300' : (syncing ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300')">
-                    <svg x-show="!online" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 5.636a9 9 0 010 12.728m0 0l-12.728-12.728m12.728 12.728L5.636 5.636"/></svg>
-                    <svg x-show="online && syncing" class="w-4 h-4 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-                    <svg x-show="online && !syncing" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
-                    <span x-show="!online">Офлайн<span x-show="pending>0"> · <span x-text="pending"></span></span></span>
-                    <span x-show="online && syncing">Синхронизация…</span>
-                    <span x-show="online && !syncing && pending>0">Отправить <span x-text="pending"></span></span>
-                </button>
+                <!-- Оффлайн / синхронизация / отклонённые сервером изменения -->
+                <div x-show="!online || pending > 0 || syncing || syncFailed.length" x-cloak class="relative">
+                    <button @click="(syncFailed.length && !syncing && pending === 0) ? (showSyncFailed = !showSyncFailed) : (TP && TP.probe().then(ok => { if (ok) TP.flush(); }))"
+                            :title="syncFailed.length && pending === 0 ? 'Сервер отклонил часть изменений — нажмите, чтобы посмотреть' : (online ? 'Нажмите, чтобы отправить сейчас' : 'Нет связи с сервером. Работайте как обычно: всё сохраняется на этом компьютере и уйдёт на сервер само, когда появится интернет. Нажмите, чтобы проверить связь')"
+                            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition"
+                            :class="!online ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300' : (syncing ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300' : (pending > 0 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'))">
+                        <svg x-show="!online" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 5.636a9 9 0 010 12.728m0 0l-12.728-12.728m12.728 12.728L5.636 5.636"/></svg>
+                        <svg x-show="online && syncing" class="w-4 h-4 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                        <svg x-show="online && !syncing && pending>0" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                        <svg x-show="online && !syncing && pending===0 && syncFailed.length" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+                        <span x-show="!online">Нет связи<span x-show="pending>0"> · в очереди <span x-text="pending"></span></span></span>
+                        <span x-show="online && syncing">Синхронизация…</span>
+                        <span x-show="online && !syncing && pending>0">Отправить <span x-text="pending"></span></span>
+                        <span x-show="online && !syncing && pending===0 && syncFailed.length">Отклонено <span x-text="syncFailed.length"></span></span>
+                    </button>
+                    <!-- список причин: что именно сервер не принял при синхронизации (409 «штрих-код занят: чей», отменённые зависимые операции) -->
+                    <div x-show="showSyncFailed && syncFailed.length" x-cloak @click.outside="showSyncFailed = false"
+                         class="absolute right-0 mt-2 w-80 max-w-[90vw] rounded-lg border border-gray-200 dark:border-slate-600 bg-white dark:bg-slate-800 shadow-xl p-3 text-xs z-40">
+                        <div class="font-semibold text-rose-700 dark:text-rose-300 mb-2">Сервер отклонил изменения</div>
+                        <div class="max-h-60 overflow-y-auto space-y-1.5">
+                            <template x-for="(f, i) in syncFailed" :key="i">
+                                <div class="text-gray-700 dark:text-gray-300 break-words border-b border-gray-100 dark:border-slate-700 last:border-0 pb-1.5 last:pb-0" x-text="f.detail || 'Отклонено сервером'"></div>
+                            </template>
+                        </div>
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400 mt-2">Эти действия не сохранены — проверьте карточку и повторите при необходимости.</p>
+                        <button type="button" @click="TP && TP.clearFailed(); showSyncFailed = false"
+                                class="mt-2 w-full px-3 py-1.5 rounded-lg bg-gray-100 dark:bg-slate-700 hover:bg-gray-200 dark:hover:bg-slate-600 text-sm font-medium">Очистить</button>
+                    </div>
+                </div>
                 <!-- Year selector -->
                 <select x-model.number="year" @change="onYearChange()" class="text-sm bg-gray-100 dark:bg-slate-700 border-0 rounded-lg px-3 py-1.5 font-medium cursor-pointer">
                     <template x-for="y in availableYears" :key="y">
@@ -1390,6 +1407,7 @@
                         <button @click="cartView='journal'; cartCard=null; loadCartJournal()" class="px-3 py-2 rounded-lg text-sm font-medium transition" :class="cartView==='journal'?'bg-brand-600 text-white':'bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500'">Журнал</button>
                         <button @click="cartView='clients'; cartCard=null; searchCartClients()" class="px-3 py-2 rounded-lg text-sm font-medium transition" :class="cartView==='clients'?'bg-brand-600 text-white':'bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500'">Клиенты</button>
                         <button @click="openLabels()" title="Печать штрих-кодов" class="px-3 py-2 rounded-lg text-sm font-medium bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500 hover:border-brand-400 transition">Наклейки</button>
+                        <button @click="openNewCart(cartCard && cartCard.client_id ? {client_id: cartCard.client_id, client_name: cartCard.client} : {})" title="Завести новый картридж" class="px-3 py-2 rounded-lg text-sm font-medium bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500 hover:border-brand-400 transition whitespace-nowrap">+ Картридж</button>
                     </div>
                 </div>
             </div>
@@ -1418,7 +1436,10 @@
                 </div>
                 <div x-show="!cartSearchResults.length && cartSearchDone" class="text-center py-12">
                     <div class="text-gray-400 mb-3">Картридж не найден</div>
-                    <button @click="cartView='clients'; cartCard=null; cartQuery=''; searchCartClients()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-sm font-medium">Завести картридж клиенту</button>
+                    <div class="flex flex-wrap justify-center gap-2">
+                        <button @click="newCartFromScan()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-sm font-medium hover:bg-brand-700 transition">Завести новый картридж</button>
+                        <button @click="cartView='clients'; cartCard=null; cartQuery=''; searchCartClients()" class="px-4 py-2 rounded-lg bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-600 dark:text-gray-300 text-sm font-medium transition">Завести картридж клиенту</button>
+                    </div>
                 </div>
                 <div x-show="!cartSearchResults.length && !cartSearchDone">
                     <div class="text-center py-10 text-gray-400">
@@ -1505,6 +1526,7 @@
             <!-- ═══ КАРТОЧКА: картриджа (single) или клиента ═══ -->
             <div x-show="(cartView==='card' || cartView==='clients') && cartCard" x-cloak>
                 <button @click="backFromCard()" class="text-sm text-gray-500 hover:text-brand-600 transition mb-3">← Назад</button>
+                <div x-show="cartCard?._offline_stub" x-cloak class="mb-3 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs" x-text="cartCard?._offline_stub"></div>
 
                 <!-- ГЕРОЙ: карточка картриджа -->
                 <template x-if="cartCard && cartCard.single">
@@ -1554,6 +1576,7 @@
                             </label>
                             <button @click="printOneLabel(cartCard.barcode)" class="px-4 py-2.5 rounded-lg bg-white dark:bg-slate-700 border border-gray-200 dark:border-slate-600 text-sm font-medium transition">Этикетка</button>
                             <button @click="openEditCart()" class="px-4 py-2.5 rounded-lg bg-white dark:bg-slate-700 border border-gray-200 dark:border-slate-600 text-sm font-medium transition">Изменить</button>
+                            <button @click="openNewCart(cartCard.client_id ? {client_id: cartCard.client_id, client_name: cartCard.client} : {})" title="Завести ещё один картридж этому клиенту" class="px-4 py-2.5 rounded-lg bg-white dark:bg-slate-700 border border-gray-200 dark:border-slate-600 text-sm font-medium transition">+ Картридж</button>
                         </div>
                         <!-- форма редактирования картриджа -->
                         <div x-show="showEditCart" x-transition class="mt-3 p-3 bg-gray-50 dark:bg-slate-700/50 rounded-lg">
@@ -1574,12 +1597,19 @@
                                     <label class="block text-[11px] text-gray-500 mb-1">Штрих-код</label>
                                     <input x-model="editCartForm.barcode" placeholder="TPR…" class="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-slate-600 dark:bg-slate-700 text-sm font-mono">
                                 </div>
-                                <div>
+                                <div class="relative">
                                     <label class="block text-[11px] text-gray-500 mb-1">Модель</label>
-                                    <select x-model.number="editCartForm.model_id" class="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-slate-600 dark:bg-slate-700 text-sm">
-                                        <option value="">— модель —</option>
-                                        <template x-for="m in cartRefs.models" :key="m.id"><option :value="m.id" x-text="m.name"></option></template>
-                                    </select>
+                                    <input id="ec-model" x-model="editCartForm.model_name" @input="ecSearchModels()" @keydown.enter.prevent="ecModelEnter()" autocomplete="off" placeholder="Начните вводить модель…"
+                                           class="w-full px-3 py-2 rounded-lg border dark:bg-slate-700 text-sm" :class="editCartForm.model_id ? 'border-emerald-400 dark:border-emerald-500' : 'border-gray-200 dark:border-slate-600'">
+                                    <div x-show="editCartModels.length" @click.away="editCartModels=[]" class="absolute z-30 left-0 right-0 mt-1 bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-600 rounded-lg shadow-lg max-h-52 overflow-y-auto">
+                                        <template x-for="m in editCartModels" :key="m.id">
+                                            <button type="button" @click="pickEditCartModel(m)" class="w-full text-left px-3 py-2 text-sm hover:bg-gray-50 dark:hover:bg-slate-700 border-b border-gray-50 dark:border-slate-700/50 flex justify-between gap-2">
+                                                <span class="truncate" x-text="m.name"></span>
+                                                <span x-show="m.count" class="text-xs text-gray-400 shrink-0" x-text="m.count"></span>
+                                            </button>
+                                        </template>
+                                    </div>
+                                    <p x-show="isNewModelName(editCartForm.model_name, editCartForm.model_id)" class="text-[11px] text-amber-600 dark:text-amber-400 mt-1">Новая модель «<span x-text="editCartForm.model_name.trim()"></span>» — будет добавлена в справочник при сохранении</p>
                                 </div>
                                 <div class="sm:col-span-2">
                                     <label class="block text-[11px] text-gray-500 mb-1">Примечание</label>
@@ -1621,25 +1651,10 @@
                                     <option value="">Выберите картридж…</option>
                                     <template x-for="ct in cartCard.cartridges" :key="ct.id"><option :value="ct.id" x-text="ct.barcode + (ct.model ? ' — ' + ct.model : '')"></option></template>
                                 </select>
-                                <button type="button" x-show="!refillForm.id" @click="showNewCart=!showNewCart" class="px-3 py-2 rounded-lg bg-gray-100 dark:bg-slate-700 text-sm font-medium whitespace-nowrap">+ новый</button>
+                                <button type="button" x-show="!refillForm.id" @click="openNewCart(cartCard.client_id ? {client_id: cartCard.client_id, client_name: cartCard.client} : {})" class="px-3 py-2 rounded-lg bg-gray-100 dark:bg-slate-700 text-sm font-medium whitespace-nowrap">+ новый</button>
                             </div>
                         </div>
                         <div x-show="cartCard.single" class="mb-3 text-sm text-gray-500">Картридж: <span class="font-mono font-semibold text-brand-600 dark:text-brand-400" x-text="cartCard.barcode"></span> <span x-text="cartCard.model ? '· ' + cartCard.model : ''"></span></div>
-
-                        <div x-show="showNewCart && !cartCard.single" x-transition class="mb-3 p-3 bg-gray-50 dark:bg-slate-700/50 rounded-lg flex gap-2 items-end flex-wrap">
-                            <div class="flex-1 min-w-[160px]">
-                                <label class="block text-xs text-gray-500 mb-1">Новый картридж — модель</label>
-                                <select x-model.number="newCart.model_id" class="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-slate-600 dark:bg-slate-700 text-sm">
-                                    <option value="">— модель —</option>
-                                    <template x-for="m in cartRefs.models" :key="m.id"><option :value="m.id" x-text="m.name"></option></template>
-                                </select>
-                            </div>
-                            <div class="min-w-[130px]">
-                                <label class="block text-xs text-gray-500 mb-1">Штрих-код (скан/пусто=авто)</label>
-                                <input x-model="newCart.barcode" placeholder="TPR…" class="w-full px-3 py-2 rounded-lg border border-gray-200 dark:border-slate-600 dark:bg-slate-700 text-sm font-mono">
-                            </div>
-                            <button type="button" @click="createCartForClient()" class="px-3 py-2 bg-brand-600 text-white rounded-lg text-sm font-medium">Создать</button>
-                        </div>
 
                         <div class="mb-3">
                             <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Тип операции</label>
@@ -1853,6 +1868,7 @@
                     <button @click="startWorkNew()" class="text-sm text-gray-500 hover:text-brand-600 transition">← Новая работа</button>
                     <button @click="startWork()" class="px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition">+ Ещё работа</button>
                 </div>
+                <div x-show="workCard?._offline_stub" x-cloak class="mb-3 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs" x-text="workCard?._offline_stub"></div>
                 <div class="bg-white dark:bg-slate-800 rounded-2xl p-4 shadow-sm border border-gray-100 dark:border-slate-700 mb-4">
                     <div class="font-bold text-lg" x-text="workCard?.client"></div>
                     <div class="text-xs text-gray-500 mt-1">
@@ -2079,6 +2095,7 @@
                     <button @click="startSaleNew()" class="text-sm text-gray-500 hover:text-brand-600 transition">← Новый товар</button>
                     <button @click="startSale()" class="px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition">+ Ещё товар</button>
                 </div>
+                <div x-show="goodsCard?._offline_stub" x-cloak class="mb-3 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs" x-text="goodsCard?._offline_stub"></div>
                 <div class="bg-white dark:bg-slate-800 rounded-2xl p-4 shadow-sm border border-gray-100 dark:border-slate-700 mb-4">
                     <div class="font-bold text-lg" x-text="goodsCard?.client"></div>
                     <div class="text-xs text-gray-500 mt-1">Позиций: <b x-text="goodsCard?.sales?.length || 0"></b>
@@ -2249,6 +2266,7 @@
                                 <button @click="deriveDoc('receipt')" class="px-3 py-2 rounded-lg bg-gray-100 dark:bg-slate-700 text-sm font-medium transition">Тов. чек</button>
                                 <button x-show="!doc?.order_id" @click="finalizeDoc()" class="px-3 py-2 rounded-lg bg-amber-500 text-white text-sm font-medium transition">Провести в ЦРМ</button>
                                 <button x-show="doc?.order_id && !doc?.is_paid" @click="markDocPaid()" class="px-3 py-2 rounded-lg bg-green-600 text-white text-sm font-medium transition">Оплачен</button>
+                                <button x-show="doc?.order_id && doc?.is_paid" @click="markDocUnpaid()" title="Ошибочно отметили оплату — вернуть счёт в долги" class="px-3 py-2 rounded-lg bg-gray-100 dark:bg-slate-700 text-sm font-medium transition">Снять оплату</button>
                                 <button x-show="doc?.order_id" @click="removeDebt()" class="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-sm font-medium transition">Убрать запись из ЦРМ</button>
                             </span>
                         </template>
@@ -2620,6 +2638,62 @@
     </div>
 </div>
 
+<!-- ═══════════════ NEW CARTRIDGE MODAL (Заправки) ═══════════════ -->
+<!-- Единая точка заведения картриджа. Намеренно не нативная форма: Enter в полях клиента/модели только переводит
+     фокус, сохраняет лишь Enter в штрих-коде или кнопка — скан, попавший в чужое поле, не создаст мусорную модель. -->
+<div x-show="showNewCartModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start sm:items-center justify-center overflow-y-auto p-3 sm:p-4" @click.self="closeNewCart()" @keydown.escape.window="if (showNewCartModal) closeNewCart()">
+    <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-md my-auto p-6" @click.stop>
+        <h3 class="font-semibold text-lg mb-1">Новый картридж</h3>
+        <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">Клиент → штрих-код (скан) → модель. Enter в клиенте и модели переводит дальше, Enter в штрих-коде сохраняет.</p>
+        <div class="space-y-3">
+            <div>
+                <label class="block text-xs font-medium text-gray-500 mb-1">Владелец (клиент)</label>
+                <input id="nc-client" type="text" x-model="newCartForm.client_name" @input.debounce.250ms="ncSearchClients()" @keydown.enter.prevent="ncClientEnter()" autocomplete="off" placeholder="Начните вводить клиента…"
+                       class="w-full px-3 py-2.5 rounded-lg border dark:bg-slate-700 text-sm" :class="newCartForm.client_id ? 'border-emerald-400 dark:border-emerald-500' : 'border-gray-200 dark:border-slate-600'">
+                <div x-show="ncClients.length" class="mt-1 max-h-40 overflow-y-auto rounded-lg border border-gray-200 dark:border-slate-600 bg-white dark:bg-slate-800 divide-y divide-gray-50 dark:divide-slate-700/50">
+                    <template x-for="c in ncClients" :key="c.client_id">
+                        <button type="button" @click="ncPickClient(c)" class="w-full text-left px-3 py-2 text-sm hover:bg-gray-50 dark:hover:bg-slate-700 flex justify-between gap-2">
+                            <span class="truncate" x-text="c.client"></span>
+                            <span class="text-xs text-gray-400 shrink-0" x-text="c.cartridges ? c.cartridges + ' картр.' : ''"></span>
+                        </button>
+                    </template>
+                </div>
+                <p x-show="newCartForm.client_name.trim() && !newCartForm.client_id && !ncClients.length" class="text-[11px] text-amber-600 dark:text-amber-400 mt-1">Новый клиент «<span x-text="newCartForm.client_name.trim()"></span>» — будет создан при сохранении</p>
+            </div>
+            <div>
+                <label class="block text-xs font-medium text-gray-500 mb-1">Штрих-код</label>
+                <input id="nc-barcode" type="text" x-model="newCartForm.barcode" @keydown.enter.prevent="ncBarcodeEnter()" autocomplete="off" placeholder="TPR… (пусто = авто)"
+                       class="w-full px-3 py-2.5 rounded-lg border border-gray-200 dark:border-slate-600 dark:bg-slate-700 text-sm font-mono">
+            </div>
+            <div>
+                <label class="block text-xs font-medium text-gray-500 mb-1">Модель</label>
+                <input id="nc-model" type="text" x-model="newCartForm.model_name" @input="ncSearchModels()" @keydown.enter.prevent="ncModelEnter()" autocomplete="off" placeholder="Начните вводить модель… (можно оставить пустой)"
+                       class="w-full px-3 py-2.5 rounded-lg border dark:bg-slate-700 text-sm" :class="newCartForm.model_id ? 'border-emerald-400 dark:border-emerald-500' : 'border-gray-200 dark:border-slate-600'">
+                <div x-show="ncModels.length" class="mt-1 max-h-40 overflow-y-auto rounded-lg border border-gray-200 dark:border-slate-600 bg-white dark:bg-slate-800 divide-y divide-gray-50 dark:divide-slate-700/50">
+                    <template x-for="m in ncModels" :key="m.id">
+                        <button type="button" @click="ncPickModel(m)" class="w-full text-left px-3 py-2 text-sm hover:bg-gray-50 dark:hover:bg-slate-700 flex justify-between gap-2">
+                            <span class="truncate" x-text="m.name"></span>
+                            <span x-show="m.count" class="text-xs text-gray-400 shrink-0" x-text="m.count"></span>
+                        </button>
+                    </template>
+                </div>
+                <p x-show="isNewModelName(newCartForm.model_name, newCartForm.model_id)" class="text-[11px] text-amber-600 dark:text-amber-400 mt-1">Новая модель «<span x-text="newCartForm.model_name.trim()"></span>» — будет добавлена в справочник при сохранении</p>
+            </div>
+            <div class="flex flex-wrap items-end gap-3">
+                <label class="flex items-center gap-1.5 text-sm cursor-pointer select-none pb-2.5"><input type="checkbox" x-model="newCartForm.is_china" class="w-4 h-4 rounded border-gray-300 dark:border-slate-500"> Китай</label>
+                <div class="flex-1 min-w-[160px]">
+                    <label class="block text-xs font-medium text-gray-500 mb-1">Примечание</label>
+                    <input type="text" x-model="newCartForm.remark" placeholder="необязательно" class="w-full px-3 py-2.5 rounded-lg border border-gray-200 dark:border-slate-600 dark:bg-slate-700 text-sm">
+                </div>
+            </div>
+        </div>
+        <div class="flex gap-2 mt-4">
+            <button type="button" @click="saveNewCart()" :disabled="ncSaving" class="px-4 py-2.5 bg-brand-600 text-white rounded-lg text-sm font-medium hover:bg-brand-700 transition disabled:opacity-60" x-text="ncSaving ? 'Сохраняю…' : 'Сохранить и заправить'"></button>
+            <button type="button" @click="closeNewCart()" class="px-4 py-2.5 bg-gray-100 dark:bg-slate-700 rounded-lg text-sm font-medium transition">Отмена</button>
+        </div>
+    </div>
+</div>
+
 <!-- ═══════════════ CLIENT CARD MODAL ═══════════════ -->
 <div x-show="showClientCard" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-center justify-center" @click.self="showClientCard=false">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-2xl mx-4 max-h-[80vh] overflow-y-auto" @click.stop>
@@ -2721,8 +2795,8 @@
 </div>
 
 <script src="vendor/jsbarcode.min.js?v=1"></script>
-<script src="offline.js?v=20260827a"></script>
-<script src="app.js?v=20260827a"></script>
+<script src="offline.js?v=20261028a"></script>
+<script src="app.js?v=20261028a"></script>
 <script>
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});

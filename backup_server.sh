@@ -3,6 +3,7 @@
 # Dumps the Postgres DB + a snapshot of critical config, verifies integrity,
 # rotates old copies, and alerts via Telegram on failure.
 # Deployed to: /opt/technoprint/backup.sh  (run by cron + pulled by the Mac)
+# Запускается от пользователя с доступом к docker (не обязательно root).
 set -uo pipefail
 
 BACKUP_DIR=/opt/technoprint/backups
@@ -20,7 +21,9 @@ mkdir -p "$BACKUP_DIR"
 
 tg() {
   [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_ADMIN_CHAT_ID:-}" ] || return 0
-  curl -s -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+  # с РФ-сервера Telegram режется — идём через SSH-туннель tp-tg-tunnel (127.0.0.1:18990), если он есть
+  local px=""; (exec 3<>/dev/tcp/127.0.0.1/18990) 2>/dev/null && px="--socks5-hostname 127.0.0.1:18990"
+  curl -s -m 15 $px "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
     --data-urlencode "chat_id=${TG_ADMIN_CHAT_ID}" \
     --data-urlencode "text=$1" >/dev/null 2>&1
   return 0
@@ -45,8 +48,10 @@ SIZE=$(du -h "$DB_OUT" | cut -f1)
 # 3) config snapshot (secrets + compose + nginx site) — needed for full DR
 tar -czf "$CFG_OUT" -C / \
   opt/technoprint/backend/.env \
+  opt/technoprint/.env \
   opt/technoprint/docker-compose.yml \
-  etc/nginx/sites-available/tp.fixpo.ru 2>>"$LOG" \
+  opt/technoprint/tg-tunnel \
+  etc/caddy/technoprint.caddy 2>>"$LOG" \
   || echo "[$(date '+%F %T')] WARN: config snapshot partial" >> "$LOG"
 
 # 4) convenience symlink to newest

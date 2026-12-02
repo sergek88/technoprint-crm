@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy import select, func, extract, case, not_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -236,17 +236,20 @@ async def sections_summary(year: int, month: int | None = None,
 @router.post("/cash-register/withdraw")
 async def withdraw_cash(
     amount: Decimal = Query(default=None),
+    on_date: date | None = Query(default=None),   # день, когда деньги реально взяли (офлайн-очередь шлёт позже)
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     balance = await _calc_cash_register(db)
     if balance <= 0:
-        return {"ok": False, "message": "Касса пуста"}
+        # явный отказ (а не 200 ok:false): офлайн-снятие, отправленное позже, не должно пропасть молча —
+        # отказ попадёт в «Отклонено» у работника
+        raise HTTPException(409, "Касса пуста — снятие не записано")
 
     # Если сумма указана — берём её, иначе всю кассу
     withdraw_amount = min(amount, balance) if amount and amount > 0 else balance
 
-    today = date.today()
+    today = min(on_date, date.today()) if on_date else date.today()
     withdrawal = CashWithdrawal(date=today, amount=withdraw_amount)
     db.add(withdrawal)
 

@@ -8,6 +8,7 @@ ACTION_LABEL = {
     "remove_debt": "Снятие записи из ЦРМ",
     "finalize": "Проведение в ЦРМ",
     "mark_paid": "Отметка «оплачено»",
+    "mark_unpaid": "Снятие отметки «оплачено»",
     "cash_withdraw": "Снятие из кассы",
     "edit_org": "Изменение реквизитов",
     "move_salary_payment": "Перенос выплаты ЗП",

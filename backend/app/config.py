@@ -15,5 +15,8 @@ CARD_COMMISSION = float(os.getenv("CARD_COMMISSION", "0"))
 
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
 TG_ADMIN_CHAT_ID = os.getenv("TG_ADMIN_CHAT_ID", "")
+# Прокси до api.telegram.org (с РФ-сервера Telegram режется ТСПУ). Пусто = напрямую.
+# Пример: socks5://tp-tg-tunnel:1080 — SSH-туннель через зарубежный сервер.
+TG_PROXY = os.getenv("TG_PROXY", "")
 
 INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")

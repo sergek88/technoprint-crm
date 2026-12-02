@@ -1,8 +1,8 @@
-const CACHE = 'tp-v57';
+const CACHE = 'tp-v60';
 const API_CACHE = 'tp-api';   // данные API — переживают обновления приложения
 // ВАЖНО: пути со штампом ?v= должны совпадать со <script src> в index.html — иначе страница
 // просит один URL, а в кэше лежит другой, и обновление до пользователя не доезжает.
-const ASSET_V = '20260827a';
+const ASSET_V = '20261028a';
 const PRECACHE = ['/', '/index.html', '/login.html', `/app.js?v=${ASSET_V}`, `/offline.js?v=${ASSET_V}`, '/manifest.json',
                   '/vendor/tailwind.js', '/vendor/alpine.min.js', '/vendor/chart.min.js', '/vendor/jsbarcode.min.js'];
 
@@ -21,6 +21,14 @@ self.addEventListener('activate', (e) => {
     self.clients.claim();
 });
 
+// ответ из кэша помечаем: приложение по заголовку понимает, что сервера сейчас нет
+// ('error' — сети нет, '5xx' — сервер лежит/перезапускается, 'timeout' — сеть медленная)
+function offlineFlag(resp, why) {
+    const h = new Headers(resp.headers);
+    h.set('X-TP-Offline', why);
+    return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
+}
+
 // fetch с таймаутом — при «зависшем TLS» (ТСПУ/перебои) не ждём вечно, а отдаём кэш
 function fetchTimeout(req, ms) {
     return new Promise((resolve, reject) => {
@@ -32,18 +40,40 @@ function fetchTimeout(req, ms) {
 self.addEventListener('fetch', (e) => {
     const url = new URL(e.request.url);
 
+    // проверка связи и офлайн-справочник — всегда мимо SW: приложение само решает, что делать
+    // (справочник большой, ему нужен свой длинный таймаут, а /health нельзя брать из кэша)
+    if (url.pathname === '/health' || url.pathname === '/api/offline/snapshot') return;
+
     // API: GET — network-first с резервом из кэша (офлайн-чтение последних данных).
     //      Записи (POST/PUT/DELETE) приложение само ставит в очередь до вызова сети — здесь просто пропускаем.
     if (url.pathname.startsWith('/api/')) {
         if (e.request.method !== 'GET') return;  // пусть идёт в сеть; офлайн обрабатывает app
-        e.respondWith(
-            fetchTimeout(e.request, 4000).then(res => {
-                if (res && res.ok) { const clone = res.clone(); caches.open(API_CACHE).then(c => c.put(e.request, clone)); }
-                return res;
-            }).catch(() => caches.open(API_CACHE).then(c => c.match(e.request)).then(c =>
-                c || new Response(JSON.stringify({ detail: 'Нет сети и нет кэша' }), { status: 503, headers: { 'Content-Type': 'application/json' } })
-            ))
-        );
+        e.respondWith((async () => {
+            let why = 'error';
+            // запрос не прерываем: если ответ придёт позже 4 с, он всё равно ляжет в кэш —
+            // на медленной, но живой связи следующий показ будет уже со свежими данными
+            const net = fetch(e.request);
+            let res = null;
+            try {
+                res = await Promise.race([net, new Promise(r => setTimeout(() => r('timeout'), 4000))]);
+            } catch (err) { res = null; }
+            if (res === 'timeout') {
+                why = 'timeout'; res = null;
+                e.waitUntil(net.then(late => { if (late && late.ok) return caches.open(API_CACHE).then(c => c.put(e.request, late)); }).catch(() => {}));
+            }
+            if (res) {
+                if (res.ok) { const copy = res.clone(); e.waitUntil(caches.open(API_CACHE).then(c => c.put(e.request, copy))); return res; }
+                // 502/503/504 от nginx — сервер недоступен: это «нет связи», а не ответ
+                if (res.status >= 502 && res.status <= 504) why = '5xx';
+                else return res;   // 4xx/401 — настоящий ответ сервера
+            }
+            {
+                const hit = await caches.open(API_CACHE).then(c => c.match(e.request));
+                if (hit) return offlineFlag(hit, why);
+                return new Response(JSON.stringify({ detail: 'Нет связи с сервером, а эти данные на этом устройстве ещё не открывались' }),
+                    { status: 503, headers: { 'Content-Type': 'application/json', 'X-TP-Offline': why } });
+            }
+        })());
         return;
     }
 
