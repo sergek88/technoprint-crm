@@ -785,7 +785,7 @@
             </div>
 
             <!-- Модал: правила зарплаты -->
-            <div x-show="showSalarySettings" x-cloak @click.self="showSalarySettings=false" class="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
+            <div x-show="showSalarySettings" x-cloak @click.self="bgClick($event) && (showSalarySettings=false)" class="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
                 <div class="bg-white dark:bg-slate-800 rounded-2xl p-5 shadow-xl w-full max-w-md">
                     <div class="flex items-center justify-between mb-3">
                         <h3 class="font-bold text-lg">Правила зарплаты</h3>
@@ -814,7 +814,7 @@
 
             <!-- Модал: перенос выплаты в другой месяц (x-if — чтобы разметка не вычислялась, пока модал закрыт) -->
             <template x-if="showMovePay">
-            <div x-cloak @click.self="showMovePay=false" @keydown.escape.window="showMovePay=false"
+            <div x-cloak @click.self="bgClick($event) && (showMovePay=false)" @keydown.escape.window="showMovePay=false"
                  class="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
                 <div class="bg-white dark:bg-slate-800 rounded-2xl p-5 shadow-xl w-full max-w-md">
                     <div class="flex items-center justify-between mb-3">
@@ -2199,7 +2199,7 @@
         </div>
 
         <!-- ════ DOCUMENT MODAL ════ -->
-        <div x-show="showDoc" x-cloak class="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-2 sm:p-4 bg-black/50" @click.self="closeDoc()">
+        <div x-show="showDoc" x-cloak class="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-2 sm:p-4 bg-black/50" @click.self="bgClick($event) && (closeDoc())">
             <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-2xl max-h-[92vh] overflow-y-auto" x-show="doc">
                 <div class="px-5 py-4 border-b border-gray-100 dark:border-slate-700 flex items-center justify-between gap-2 sticky top-0 bg-white dark:bg-slate-800 z-10">
                     <div class="min-w-0">
@@ -2317,7 +2317,7 @@
             </div>
 
             <!-- модалка: все типы операций для модели -->
-            <div x-show="priceModel || priceModelLoading" x-cloak @click.self="priceModel=null"
+            <div x-show="priceModel || priceModelLoading" x-cloak @click.self="bgClick($event) && (priceModel=null)"
                  class="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
                 <div class="bg-white dark:bg-slate-800 rounded-2xl p-5 shadow-xl w-full max-w-lg max-h-[85vh] overflow-y-auto">
                     <div class="flex items-center justify-between mb-3">
@@ -2474,7 +2474,7 @@
     </main>
 
     <!-- ════ ПЕЧАТЬ ШТРИХ-КОДОВ (наклейки на картриджи) ════ -->
-    <div x-show="showLabels" x-cloak @click.self="showLabels=false" class="fixed inset-0 bg-black/40 flex items-start justify-center p-4 z-50 overflow-y-auto">
+    <div x-show="showLabels" x-cloak @click.self="bgClick($event) && (showLabels=false)" class="fixed inset-0 bg-black/40 flex items-start justify-center p-4 z-50 overflow-y-auto">
         <div class="bg-white dark:bg-slate-800 rounded-2xl p-5 shadow-xl w-full max-w-5xl my-4">
             <div class="flex items-center justify-between mb-3">
                 <h3 class="font-bold text-lg">Печать штрих-кодов на самоклейку</h3>
@@ -2544,7 +2544,7 @@
 <div id="label-print-root"></div>
 
 <!-- ═══════════════ GLOBAL SEARCH MODAL ═══════════════ -->
-<div x-show="searchOpen" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start justify-center pt-20" @click.self="searchOpen=false" @keydown.escape.window="searchOpen=false">
+<div x-show="searchOpen" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start justify-center pt-20" @click.self="bgClick($event) && (searchOpen=false)" @keydown.escape.window="searchOpen=false">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-lg mx-4 overflow-hidden" @click.stop>
         <div class="flex items-center gap-3 px-4 border-b border-gray-200 dark:border-slate-700">
             <svg class="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
@@ -2571,7 +2571,7 @@
 
 <!-- ═══════════════ NEW CLIENT MODAL ═══════════════ -->
 <!-- ═══════════════ MERGE CLIENT MODAL ═══════════════ -->
-<div x-show="showMergeModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start justify-center pt-16" @click.self="showMergeModal=false">
+<div x-show="showMergeModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start justify-center pt-16" @click.self="bgClick($event) && (showMergeModal=false)">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-md mx-4 p-6" @click.stop>
         <h3 class="font-semibold text-lg mb-1">Объединить дубль</h3>
         <p class="text-sm text-gray-500 dark:text-gray-400 mb-3">Дубль <b class="text-red-600 dark:text-red-400" x-text="mergeSource?.name"></b> будет <b>удалён</b>, а вся его история (заказы, заправки, счета, авансы) перенесётся на выбранного клиента.</p>
@@ -2591,10 +2591,10 @@
     </div>
 </div>
 
-<div x-show="showClientModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start sm:items-center justify-center overflow-y-auto p-3 sm:p-4" @click.self="showClientModal=false">
+<div x-show="showClientModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start sm:items-center justify-center overflow-y-auto p-3 sm:p-4" @click.self="bgClick($event) && closeClientModalBg()">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-md my-auto max-h-[92vh] overflow-y-auto p-6" @click.stop>
         <h3 class="font-semibold text-lg mb-4" x-text="editingClient ? 'Редактировать клиента' : 'Новый клиент'"></h3>
-        <form @submit.prevent="saveClient()">
+        <form @submit.prevent="saveClient()" @keydown.enter="clientFormEnter($event)">
             <div class="space-y-3">
                 <div>
                     <label class="block text-xs font-medium text-gray-500 mb-1">Название / ФИО</label>
@@ -2641,7 +2641,7 @@
 <!-- ═══════════════ NEW CARTRIDGE MODAL (Заправки) ═══════════════ -->
 <!-- Единая точка заведения картриджа. Намеренно не нативная форма: Enter в полях клиента/модели только переводит
      фокус, сохраняет лишь Enter в штрих-коде или кнопка — скан, попавший в чужое поле, не создаст мусорную модель. -->
-<div x-show="showNewCartModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start sm:items-center justify-center overflow-y-auto p-3 sm:p-4" @click.self="closeNewCart()" @keydown.escape.window="if (showNewCartModal) closeNewCart()">
+<div x-show="showNewCartModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-start sm:items-center justify-center overflow-y-auto p-3 sm:p-4" @click.self="bgClick($event) && (closeNewCart())" @keydown.escape.window="if (showNewCartModal) closeNewCart()">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-md my-auto p-6" @click.stop>
         <h3 class="font-semibold text-lg mb-1">Новый картридж</h3>
         <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">Клиент → штрих-код (скан) → модель. Enter в клиенте и модели переводит дальше, Enter в штрих-коде сохраняет.</p>
@@ -2695,7 +2695,7 @@
 </div>
 
 <!-- ═══════════════ CLIENT CARD MODAL ═══════════════ -->
-<div x-show="showClientCard" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-center justify-center" @click.self="showClientCard=false">
+<div x-show="showClientCard" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-center justify-center" @click.self="bgClick($event) && (showClientCard=false)">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-2xl mx-4 max-h-[80vh] overflow-y-auto" @click.stop>
         <div class="p-6 border-b border-gray-200 dark:border-slate-700">
             <div class="flex items-center gap-4">
@@ -2742,7 +2742,7 @@
 </div>
 
 <!-- ═══════════════ DEDUCTION MODAL ═══════════════ -->
-<div x-show="showDeductionModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-center justify-center" @click.self="showDeductionModal=false">
+<div x-show="showDeductionModal" x-cloak x-transition.opacity class="fixed inset-0 bg-black/50 z-50 flex items-center justify-center" @click.self="bgClick($event) && (showDeductionModal=false)">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-sm mx-4 p-6" @click.stop>
         <h3 class="font-semibold mb-4">Списать с аванса</h3>
         <form @submit.prevent="saveDeduction()">
@@ -2760,7 +2760,7 @@
 </div>
 
 <!-- ═══════════════ CASH REGISTER EDIT MODAL (admin) ═══════════════ -->
-<div x-show="showCashEdit" x-cloak x-transition.opacity class="fixed inset-0 bg-black/40 dark:bg-black/60 z-50 flex items-center justify-center" @click.self="showCashEdit=false" @keydown.escape.window="showCashEdit=false">
+<div x-show="showCashEdit" x-cloak x-transition.opacity class="fixed inset-0 bg-black/40 dark:bg-black/60 z-50 flex items-center justify-center" @click.self="bgClick($event) && (showCashEdit=false)" @keydown.escape.window="showCashEdit=false">
     <div class="modal-pop bg-white dark:bg-slate-800 rounded-2xl shadow-xl w-full max-w-sm mx-4 p-6" @click.stop>
         <div class="flex items-center gap-3 mb-1">
             <div class="w-9 h-9 bg-emerald-500 rounded-xl flex items-center justify-center shrink-0">
@@ -2795,8 +2795,8 @@
 </div>
 
 <script src="vendor/jsbarcode.min.js?v=1"></script>
-<script src="offline.js?v=20261028a"></script>
-<script src="app.js?v=20261028a"></script>
+<script src="offline.js?v=20261214b"></script>
+<script src="app.js?v=20261214b"></script>
 <script>
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});

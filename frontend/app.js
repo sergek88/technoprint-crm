@@ -2,6 +2,14 @@
 const API = location.origin;
 const TOKEN_KEY = 'tp_token';
 
+// ═══════════════ ФОН МОДАЛОК ═══════════════
+// Окно закрывается кликом по тёмному фону — но только если кнопку мыши и нажали, и отпустили на фоне.
+// Иначе «выделил текст в поле и отпустил мышь за краем окна» браузер засчитывает как клик по фону
+// (click уходит общему предку — фону), и окно с введёнными данными закрывалось само.
+let _tpPressTarget = null;
+document.addEventListener('pointerdown', (e) => { _tpPressTarget = e.target; }, true);
+function bgClick(e) { return e.target === e.currentTarget && _tpPressTarget === e.currentTarget; }
+
 async function api(path, opts = {}) {
     const method = (opts.method || 'GET').toUpperCase();
     // записи с поддержкой офлайна → через движок очереди (онлайн-попытка → иначе очередь + идемпотентность)
@@ -145,7 +153,7 @@ function app() {
         // --- Clients ---
         clientsList: [],
         clientSearch: '',
-        showClientModal: false,
+        showClientModal: false, _clientFormInit: "",
         editingClient: null,
         showMergeModal: false, mergeSource: null, mergeQuery: '', mergeResults: [],
         clientForm: { name: '', phone: '', client_type: 'org', notes: '', full_name: '', inn: '', kpp: '', address: '', account: '', corr_account: '', bank: '', bik: '', director: '' },
@@ -731,7 +739,27 @@ function app() {
         openNewClientModal() {
             this.editingClient = null;
             this.clientForm = { name: '', phone: '', client_type: 'org', notes: '', full_name: '', inn: '', kpp: '', address: '', account: '', corr_account: '', bank: '', bik: '', director: '' };
+            this._clientFormInit = JSON.stringify(this.clientForm);
             this.showClientModal = true;
+        },
+        // клик по фону: закрыть, только если ничего не введено/не изменено — иначе данные пропали бы
+        closeClientModalBg() {
+            if (JSON.stringify(this.clientForm) !== this._clientFormInit) {
+                this.toast('Есть несохранённые данные — нажмите «Сохранить» или «Отмена»', 'info');
+                return;
+            }
+            this.showClientModal = false;
+        },
+        // Enter в поле формы клиента — переход к следующему полю (привычка из старой программы),
+        // а не «Сохранить и закрыть»: окно закрывалось посреди ввода. Сохраняет только кнопка «Сохранить».
+        clientFormEnter(e) {
+            const t = e.target;
+            if (!t || t.tagName !== 'INPUT' || e.isComposing) return;   // в «Заметках» Enter — перенос строки
+            e.preventDefault();
+            const fields = [...e.currentTarget.querySelectorAll('input, select, textarea')]
+                .filter(el => !el.disabled && el.offsetParent !== null);   // скрытые реквизиты физлица пропускаем
+            const next = fields[fields.indexOf(t) + 1];
+            if (next) next.focus();
         },
         editClient(c) {
             const s = c || this.selectedClient || {};
@@ -741,6 +769,7 @@ function app() {
                 full_name: s.full_name || '', inn: s.inn || '', kpp: s.kpp || '', address: s.address || '',
                 account: s.account || '', corr_account: s.corr_account || '', bank: s.bank || '', bik: s.bik || '', director: s.director || '',
             };
+            this._clientFormInit = JSON.stringify(this.clientForm);
             this.showClientCard = false;
             this.showClientModal = true;
         },
